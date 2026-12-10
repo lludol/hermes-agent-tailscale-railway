@@ -1,58 +1,45 @@
 # Deploy and Host Hermes Agent (Private via Tailscale) on Railway
 
-[Hermes Agent](https://github.com/NousResearch/hermes-agent) is the open-source, self-improving AI agent from Nous Research: it has persistent memory, skills, a terminal, web search, and scheduled (cron) jobs. This template runs your own Hermes on Railway, reachable **only from your Tailscale tailnet**, from the **Hermes Desktop** app or a browser. It has no public URL, and there is nothing to configure.
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) is the open-source, self-improving AI agent from Nous Research, with persistent memory, skills, a terminal, web search and scheduled (cron) jobs. This template runs your own Hermes on Railway, reachable **only from your Tailscale tailnet**, from **Hermes Desktop** or a browser. No public URL, nothing to configure.
 
 ## About Hosting Hermes Agent (Private via Tailscale)
 
-Hermes runs as a long-lived **gateway**. The gateway owns your chats, memory, cron scheduler and the **Webapp** API that Hermes Desktop connects to. This template deploys two Railway services:
+Hermes runs as a long-lived **gateway**: it owns your chats, memory, cron jobs and the **Webapp** API that Hermes Desktop connects to. The template deploys two services:
 
-- **hermes** runs the official `nousresearch/hermes-agent` image, pinned by digest, with its data on a volume.
-- **tailscale** runs a Tailscale machine that joins your Tailscale account with one click on a login link. It serves `https://hermes.<your-tailnet>.ts.net` with a valid certificate and forwards to Hermes over Railway's private network.
+- **hermes**: the official `nousresearch/hermes-agent` image, pinned by digest, with its data on a volume.
+- **tailscale**: a Tailscale machine that joins your account with one click on a login link, serves `https://hermes.<your-tailnet>.ts.net` with a valid certificate, and forwards to Hermes over Railway's private network.
 
-Neither service has a public domain. Sign-in stays on (username/password or session token), and the only way in is through your tailnet.
+Neither service has a public domain. Sign-in stays on, and the only way in is your tailnet.
 
 ## Common Use Cases
 
-- A personal, always-on AI agent that you drive from Hermes Desktop on any of your machines
-- Scheduled jobs (cron) that keep running while your laptop is closed
-- A remote coding and research workspace with a terminal and files, in the cloud
-- A private agent for a small trusted team that shares one tailnet, with no public attack surface
+- A personal, always-on AI agent you drive from Hermes Desktop on any of your machines
+- Scheduled jobs that keep running while your laptop is closed
+- A remote coding and research workspace with a terminal and files
+- A private agent for a small trusted team sharing one tailnet
 
 ## Dependencies for Hermes Agent (Private via Tailscale) Hosting
 
-- [Hermes Agent](https://github.com/NousResearch/hermes-agent), latest stable release (Docker image `nousresearch/hermes-agent`, pinned by digest)
-- [Tailscale](https://tailscale.com), latest stable release (Docker image `tailscale/tailscale`, pinned by digest), using userspace networking and `tailscale serve`
-- An LLM provider account (Nous Portal, OpenRouter, Anthropic, OpenAI, …)
-- [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop) on your computer, or any browser
+- [Hermes Agent](https://github.com/NousResearch/hermes-agent), latest stable release
+- [Tailscale](https://tailscale.com), latest stable release (userspace networking + `tailscale serve`)
+- An LLM provider (Nous Portal, OpenRouter, Anthropic, OpenAI, …)
+- [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop), or any browser
 
 ### Deployment Dependencies
 
-- A Tailscale account: [tailscale.com](https://tailscale.com). The free Personal plan is enough. You need no auth key and no admin settings.
-- Hermes Desktop: [hermesagent.com/docs/user-guide/desktop](https://hermesagent.com/docs/user-guide/desktop)
-- Hermes docs: [Connecting to a remote backend](https://hermesagent.com/docs/user-guide/desktop#connecting-to-a-remote-backend) and [Webapp Authentication](https://hermesagent.com/docs/user-guide/features/webapp-auth)
-- A Railway **Hobby plan or higher**. The Hermes image is about 4.7 GB, which is over the Free and Trial plans' 4 GB image limit.
+- A [Tailscale](https://tailscale.com) account. The free plan is enough; no auth key or admin settings needed.
+- Hermes docs: [remote backends](https://hermesagent.com/docs/user-guide/desktop#connecting-to-a-remote-backend) and [Webapp sign-in](https://hermesagent.com/docs/user-guide/features/webapp-auth)
+- A Railway **Hobby plan or higher**: the Hermes image (~4.7 GB) exceeds the Free and Trial 4 GB limit.
 
 ### Implementation Details
 
 ```
-Desktop / browser ──HTTPS (tailnet only)──▶ https://hermes.<tailnet>.ts.net
-                                              │  tailscale serve (ts.net certificate)
-                                              ▼
-            ┌────────────── Railway project (private network) ──────────────┐
-            │  tailscale                         hermes                       │
-            │  userspace tailscaled  ──HTTP──▶  gateway + Webapp on [::]:9120 │
-            │  volume /var/lib/tailscale         volume /opt/data             │
-            └─────────────────────────────────────────────────────────────────┘
+Desktop / browser --HTTPS (tailnet only)--> https://hermes.<tailnet>.ts.net
+  tailscale service: tailscale serve --HTTP, private network--> hermes:9120
 ```
 
-- **hermes**:
-  - Keeps the official image's entrypoint and its s6-overlay process supervision.
-  - On every boot, writes the Webapp listener settings (`::`, port 9120) into `/opt/data/config.yaml`, then starts the gateway with its cron scheduler.
-  - The sign-in credentials are generated by the template.
-- **tailscale**:
-  - Runs `tailscaled` in userspace mode, because Railway has no TUN device.
-  - Its machine identity is kept on a volume, so after the first sign-in it reconnects on its own after restarts and redeploys.
-- The `::` bind accepts both IPv4 and IPv6, so it works in every Railway environment.
+- **hermes** keeps the official entrypoint and s6 supervision. On each boot it writes the Webapp settings (`::`, port 9120) to `config.yaml`, then starts the gateway and its cron scheduler.
+- **tailscale** runs in userspace mode (Railway has no TUN device). Its identity lives on a volume, so it reconnects by itself after restarts.
 
 ## Why Deploy Hermes Agent (Private via Tailscale) on Railway?
 
@@ -64,158 +51,114 @@ By deploying Hermes Agent (Private via Tailscale) on Railway, you are one step c
 
 ## Setup in 3 steps
 
-### 1. Deploy
+**1. Deploy.** Click **Deploy**; there are no variables to fill in. The first build takes 3–5 minutes.
 
-Click **Deploy** on the template. There are no variables to fill in. The first build takes 3–5 minutes, because the Hermes image is large.
+**2. Add the machine to your Tailscale account.** Open the **tailscale** service → **Deployments → View logs**, and open the link in the box:
 
-### 2. Add the machine to your Tailscale account
+```
+[hermes-ts] ACTION NEEDED: add this machine to your Tailscale account.
+[hermes-ts]     https://login.tailscale.com/a/...
+```
 
-1. Open the **tailscale** service, then **Deployments → View logs**.
-2. Open the link in the box:
-
-   ```
-   [hermes-ts] ACTION NEEDED: add this machine to your Tailscale account.
-   [hermes-ts]     https://login.tailscale.com/a/...
-   ```
-
-3. Sign in to Tailscale.
-4. If this is the first HTTPS service on your tailnet, the logs show a second box with an **Enable HTTPS** link. Click **Enable**. You do this only once per tailnet.
-
-When it's done, the logs print your URL:
+Sign in to Tailscale. If this is the first HTTPS service on your tailnet, a second box shows an **Enable HTTPS** link: click **Enable** (once per tailnet). The logs then print your URL:
 
 ```
 [hermes-ts]  Hermes is ready on your tailnet:
 [hermes-ts]      https://hermes.<tailnet>.ts.net
 ```
 
-The deployment waits up to 30 minutes for you to open the link. If it times out, click **Redeploy** on the tailscale service to get a fresh link.
+The link stays valid for 30 minutes. If it expires, **Redeploy** the tailscale service for a new one.
 
-### 3. Connect
+**3. Connect** from a device on your tailnet:
 
-**Hermes Desktop**, on a computer that is on your tailnet:
+- **Hermes Desktop**: **Settings → Machines → Add connection → Remote machine**. Gateway URL `https://hermes.<tailnet>.ts.net`, then either **Session token** (paste `HERMES_DASHBOARD_SESSION_TOKEN`) or **Sign in** (`admin` and `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`). Both values are in the **hermes** service's Variables tab. Click **Test**, then **Save**.
+- **Browser**: open `https://hermes.<tailnet>.ts.net` and sign in with the same username and password.
 
-1. Open **Settings → Machines → Saved connections → Add connection → Remote machine**, and set:
-   - **Name**: e.g. `Railway`
-   - **Gateway URL**: `https://hermes.<tailnet>.ts.net`
-   - **Authentication**: one of these:
-     - **Session token**: paste `HERMES_DASHBOARD_SESSION_TOKEN` from the **hermes** service's Variables tab in Railway.
-     - **Sign in**: sign in with `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` (`admin`) and `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`.
-2. Click **Test**, then **Save connection**.
+The first request can take up to a minute while the certificate is issued.
 
-**Browser**, on a device that is on your tailnet: open `https://hermes.<tailnet>.ts.net` and sign in with the same username and password.
+**Then pick your model** in Desktop's settings, or just ask Hermes to set itself up. Everything else (timezone, platforms, skills) is configured from Hermes too and stored on the volume.
 
-The first HTTPS request can take up to a minute while Tailscale issues the certificate.
-
-**Then pick your model.** In Desktop's settings, choose a provider and model and paste your API key, or just ask Hermes to set itself up. Everything else is configured from Hermes too: the timezone for cron jobs, messaging platforms and skills. Your settings are stored on the Hermes volume, so they survive redeploys and upgrades.
-
-**Recommended (one click):** in the [Tailscale admin console → Machines](https://login.tailscale.com/admin/machines), open the `hermes` machine's menu and choose **Disable key expiry**. Otherwise Tailscale asks you to sign the machine in again after 180 days. If that happens, restart the tailscale service and open the new link in its logs.
+**Recommended:** in the [Tailscale admin console](https://login.tailscale.com/admin/machines), choose **Disable key expiry** on the `hermes` machine. Otherwise Tailscale asks you to sign it in again after 180 days.
 
 ### Known limitation: browser automation
 
-**Hermes' built-in browser doesn't work on Railway for now.** Railway doesn't allow the security sandbox that Chromium needs, and this template won't run Chromium without it, so the browser tool fails to start. Web search and page reading still work, because they don't use a local browser.
-
-If you need browsing, use a hosted browser: add a [Browser Use](https://browser-use.com) or [Browserbase](https://www.browserbase.com) API key in Hermes, or use the browser included with a [Nous Portal](https://portal.nousresearch.com) subscription.
+**Hermes' built-in browser doesn't work on Railway for now.** Railway doesn't allow the sandbox Chromium needs, and this template won't run Chromium without it. Web search and page reading still work. For browsing, add a [Browser Use](https://browser-use.com) or [Browserbase](https://www.browserbase.com) key in Hermes, or use a [Nous Portal](https://portal.nousresearch.com) subscription's browser.
 
 ---
 
 ## Railway variables
 
-You don't need to change anything. These are the values the template sets:
+Nothing to change. The template generates the sign-in values on the **hermes** service:
 
-| Service | Variable | Default | Description |
-|---|---|---|---|
-| hermes | `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` | `admin` | Username for the browser and Desktop's **Sign in**. |
-| hermes | `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` | generated | Password for the browser and Desktop's **Sign in**. |
-| hermes | `HERMES_DASHBOARD_BASIC_AUTH_SECRET` | generated | Session signing key. Keeps you signed in across restarts. |
-| hermes | `HERMES_DASHBOARD_SESSION_TOKEN` | generated | Token for Desktop's **Session token** option. |
-| hermes | `PORT` | `9120` | Webapp port, also probed by the Railway healthcheck. |
-| tailscale | `TS_HOSTNAME` | `hermes` | Machine name. Your URL is `https://<TS_HOSTNAME>.<tailnet>.ts.net`. |
-| tailscale | `HERMES_PRIVATE_HOST` | `${{hermes.RAILWAY_PRIVATE_DOMAIN}}` | Where Tailscale forwards traffic. Set automatically. |
-| tailscale | `HERMES_PORT` | `9120` | Hermes Webapp port. |
-| tailscale | `PORT` | `9002` | Port of the `/healthz` endpoint, used by the Railway healthcheck. |
+| Variable | Use |
+|---|---|
+| `HERMES_DASHBOARD_BASIC_AUTH_USERNAME` | Username for browser and Desktop **Sign in** (`admin`) |
+| `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` | Password for browser and Desktop **Sign in** |
+| `HERMES_DASHBOARD_SESSION_TOKEN` | Desktop **Session token** |
+| `HERMES_DASHBOARD_BASIC_AUTH_SECRET` | Keeps you signed in across restarts |
 
-To change the password or token, edit the variable and redeploy **hermes**.
+To change one, edit it and redeploy **hermes**.
 
 ---
 
 ## Security
 
-- **No public endpoint.** Neither service has a Railway domain. Hermes is reachable only on Railway's private network, and the only way onto that network from outside is the Tailscale machine in your tailnet.
-- **Sign-in stays on.** The Webapp listens on a non-loopback address, which always engages Hermes' sign-in gate. Hermes treats username/password as fine only on a trusted network or behind a VPN, which is what Tailscale provides here.
-- **The Tailscale machine cannot reach your other devices.** It runs in userspace mode with no outbound proxy, so nothing in either container can open connections into your tailnet. It only answers HTTPS on port 443.
-- **The login link only appears in your Railway logs.** The first person to open it decides which Tailscale account the machine joins, so don't share deploy logs before you've signed in. The Hermes password still protects the agent either way.
-- **Tailscale state is root-only** (`0700`, in the tailscale container and volume), out of reach of the `hermes` user and the agent.
-- **The agent can read its own environment.** Hermes has a terminal tool, so it can see its own sign-in variables. This crosses no trust boundary, because the agent already controls its own data. No Tailscale credential is ever stored on the hermes service.
-- **Optional hardening for shared tailnets:** if other people share your tailnet, restrict who can reach the `hermes` machine in your [access controls](https://login.tailscale.com/admin/acls).
+- **No public endpoint.** Hermes is reachable only on Railway's private network; the only way in from outside is the Tailscale machine on your tailnet.
+- **Sign-in always on.** A non-loopback Webapp can't run without a sign-in provider.
+- **No path into your tailnet.** The Tailscale machine runs in userspace with no proxy: nothing in either container can reach your other devices.
+- **The login link only appears in your Railway logs.** Whoever opens it first picks the Tailscale account, so don't share logs before signing in.
+- **Tailscale state is root-only**, in its own container and volume, out of reach of the agent.
+- **The agent can read its own sign-in variables** (it has a terminal). No Tailscale credential is ever on the hermes service.
+- **Shared tailnet?** Restrict who can reach `hermes` in your [access controls](https://login.tailscale.com/admin/acls).
 
 ---
 
 ## Cost estimate
 
-On the Hobby plan ($5/month, which includes $5 of usage), billed per minute:
+Hobby plan ($5/month including $5 of usage), billed per minute:
 
-| Item | Typical usage | Approximate monthly cost |
-|---|---|---|
-| hermes memory | 0.4–1 GB (more during heavy tasks) | $4–10 |
-| hermes CPU | ~0.02–0.05 vCPU average | $0.40–1 |
-| tailscale | ~50 MB RAM, ~0.01 vCPU | ~$0.70 |
-| volumes + daily backups | 1–5 GB + 0.1 GB, plus backups, at $0.15/GB | $0.30–1.50 |
-| **Total** | | **≈ $5–13 / month** |
+| Item | Monthly |
+|---|---|
+| hermes (0.4–1 GB RAM, light CPU) | $4–11 |
+| tailscale (~50 MB RAM) | ~$0.70 |
+| volumes + daily backups | $0.30–1.50 |
+| **Total** | **≈ $5–13** |
 
-LLM usage is billed separately by your provider.
+LLM usage is billed by your provider.
 
 ---
 
 ## Upgrades
 
-- **Checked daily.** New stable releases of Hermes Agent and Tailscale are picked up automatically. Release candidates and canary builds are skipped.
-- **Tested before you see them.** Each upgrade runs the full test suite before it is published: Hermes boot, browser and Desktop sign-in, the Desktop API, cron, and an end-to-end Tailscale test. Major Hermes versions are also reviewed by hand.
-- **You decide when to apply.** When an upgrade is published, Railway shows an **update available** notice on your project. Apply it when it suits you. The [changelog](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/CHANGELOG.md) lists every upgrade with links to the upstream release notes.
-- **Your data stays.** Chats, memory, skills and settings live on the Hermes volume. Hermes migrates its configuration automatically on the first boot of a new version.
+- **Checked daily.** New stable Hermes Agent and Tailscale releases are picked up automatically (no release candidates).
+- **Tested first.** Each upgrade passes the full test suite (boot, sign-in, Desktop API, cron, end-to-end Tailscale) before it's published. Major Hermes versions are reviewed by hand.
+- **You choose when.** Railway shows **update available** on your project; apply it when you like. See the [changelog](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/CHANGELOG.md).
+- **Your data stays** on the volume; Hermes migrates its config on first boot.
 
 ### Backups
 
-The **hermes** volume is backed up **daily**, so you can roll back if an upgrade ever goes wrong. Keep backups on:
-
-1. Open the **hermes** service → **Backups**.
-2. Check that the schedule includes **Daily**. If not, enable it.
-3. To roll back, restore the latest backup taken before the upgrade, then open **Deployments** and use **Rollback** on the previous deployment.
-
-Backups are billed at Railway's volume storage rate. The tailscale volume needs no backup: if it is lost, you sign the machine in again with a new login link.
+The **hermes** volume is backed up **daily**. Check **hermes → Backups** shows **Daily** and enable it if not. To roll back an upgrade, restore the backup from before it, then **Rollback** to the previous deployment.
 
 ---
 
 ## Troubleshooting
 
-**I can't find the login link**
-Open the **tailscale** service → **Deployments** → latest deployment → **View logs**, and look for `ACTION NEEDED`. If the deployment has already failed (the link waits 30 minutes), click **Redeploy** to get a new one.
+**Can't find the login link:** tailscale service → **Deployments** → latest → **View logs**, look for `ACTION NEEDED`. If the deployment failed (30-minute limit), **Redeploy**.
 
-**Desktop "Test" fails, or the URL does not load**
-- Make sure the computer running Desktop is signed in to the same Tailscale account: `tailscale status` should list `hermes`.
-- Check that the tailscale logs show `Hermes is ready on your tailnet`. If they show an **Enable HTTPS** box instead, open that link.
-- The first request can take up to a minute while the certificate is issued.
+**Desktop "Test" fails / URL doesn't load:** your device must be on the same tailnet (`tailscale status` lists `hermes`), and the tailscale logs must show `Hermes is ready on your tailnet`. An **Enable HTTPS** box means that link still needs opening.
 
-**`502 Bad Gateway`**
-Hermes is still starting, because its first boot takes a few minutes. Wait for the **hermes** service to turn green.
+**`502 Bad Gateway`:** Hermes is still starting. Wait for the **hermes** service to turn green.
 
-**The machine shows up as `hermes-1`**
-An older `hermes` machine still exists in your Tailscale account. Delete it in the [admin console](https://login.tailscale.com/admin/machines), then rename the new one to `hermes`.
+**Machine named `hermes-1`:** delete the old `hermes` machine in the [admin console](https://login.tailscale.com/admin/machines) and rename the new one.
 
-**It worked, then stopped after a few months**
-The Tailscale machine key expired after 180 days. Restart the tailscale service, open the new link in its logs, and then disable key expiry on the machine.
+**Stopped working after months:** the machine key expired. Restart the tailscale service, open the new link, then disable key expiry.
 
-**"Invalid credentials" when signing in**
-Copy the values again from the **hermes** service's Variables tab. The username is `admin` unless you changed it.
+**"Invalid credentials":** copy the values again from the **hermes** Variables tab.
 
-**Signed out after every restart**
-`HERMES_DASHBOARD_BASIC_AUTH_SECRET` must stay set. The template generates it.
+**Browser tool fails (Chromium exit -6):** expected on Railway for now, see the known limitation above.
 
-**The browser tool fails to start (Chromium exits with code -6)**
-Expected on Railway for now: see [Known limitation: browser automation](#known-limitation-browser-automation).
-
-**Deploy fails with an image-size error**
-The Hermes image is about 4.7 GB. Use the Hobby plan or higher.
+**Image-size error on deploy:** use the Hobby plan or higher.
 
 ## License
 
-[MIT](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/LICENSE). Hermes Agent and Tailscale are the property of their respective owners. This template is not affiliated with Nous Research or Tailscale.
+[MIT](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/LICENSE). Hermes Agent and Tailscale belong to their respective owners. Not affiliated with Nous Research or Tailscale.
