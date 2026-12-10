@@ -1,5 +1,7 @@
 # Deploy and Host Hermes Agent (Private via Tailscale) on Railway
 
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/hermes-agent-private-via-tailscale)
+
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) is the open-source, self-improving AI agent from Nous Research, with persistent memory, skills, a terminal, web search and scheduled (cron) jobs. This template runs your own Hermes on Railway, reachable **only from your Tailscale tailnet**, from **Hermes Desktop** or a browser. No public URL, nothing to configure.
 
 ## About Hosting Hermes Agent (Private via Tailscale)
