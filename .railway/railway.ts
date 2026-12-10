@@ -7,21 +7,10 @@
 //   tailscale  Tailscale userspace node; `tailscale serve` exposes Hermes on
 //              https://<TS_HOSTNAME>.<tailnet>.ts.net (/tailscale, volume /var/lib/tailscale)
 //
-// Usage (Railway CLI >= 5.42.1, Node.js >= 22):
-//   npm install                # TypeScript SDK used to evaluate this file
-//   railway link               # pick the project + environment
-//   railway config plan        # review
-//   railway config apply
-//
-// Then set the one value only you have (left alone by this file, see `ignore`):
-//   railway variables --service tailscale --set TS_AUTHKEY=tskey-auth-...
-//
-// The marketplace template is built in Railway's template composer with the
-// same settings; see the README.
+// Mirrors the service settings of the published Railway template.
 
 import { defineRailway, github, project, service, volume } from "railway/iac";
 
-// Source repository (change it in your fork).
 const REPO = "lludol/hermes-agent-tailscale-railway";
 const BRANCH = "main";
 
@@ -79,8 +68,10 @@ export default defineRailway(() => {
       dockerfilePath: "Dockerfile",
       watchPatterns: ["/tailscale/**"],
     },
+    // /healthz turns 200 once the machine is signed in to Tailscale. On the
+    // first deploy that waits for the user to open the login link in the logs.
     healthcheck: "/healthz",
-    healthcheckTimeout: 300,
+    healthcheckTimeout: 1800,
     deploy: {
       restartPolicyType: "ON_FAILURE",
       restartPolicyMaxRetries: 10,
@@ -98,15 +89,7 @@ export default defineRailway(() => {
 
   return project("hermes-agent-tailscale-railway", {
     variables: {
-      // Values only you have. Set them with `railway variables`; IaC leaves
-      // them alone. TS_AUTHKEY lives on the tailscale service only. Model
-      // provider keys are optional: Hermes Desktop can store them in
-      // /opt/data/.env instead.
-      ignore: [
-        "RAILWAY_*",
-        "tailscale/TS_AUTHKEY",
-        "hermes/*_API_KEY",
-      ],
+      ignore: ["RAILWAY_*", "hermes/*_API_KEY"],
     },
     resources: [hermes, tailscale, hermesData, tailscaleState],
   });

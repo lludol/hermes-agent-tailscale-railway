@@ -1,8 +1,9 @@
 # Tailscale sidecar for hermes-agent-tailscale-railway.
 #
-# Official Tailscale image, unmodified except for a small entrypoint that
-# renders the `tailscale serve` config and then execs the image's own
-# containerboot (tailscaled --tun=userspace-networking + tailscale up + serve).
+# Official Tailscale image, unmodified except for a small entrypoint: it execs
+# the image's own containerboot (tailscaled --tun=userspace-networking +
+# tailscale up), prints the login link on first boot, then runs
+# `tailscale serve` to expose Hermes over HTTPS on the node's ts.net name.
 #
 # Bump both values together. The digest is the multi-arch index digest of the
 # tag on Docker Hub. Note: Tailscale's Docker `stable` tag can lag behind the
@@ -29,7 +30,6 @@ ENV TS_STATE_DIR=/var/lib/tailscale \
     TS_ACCEPT_DNS=false \
     TS_ENABLE_HEALTH_CHECK=true \
     TS_LOCAL_ADDR_PORT=[::]:9002 \
-    TS_SERVE_CONFIG=/run/hermes-ts/serve.json \
     TS_HOSTNAME=hermes
 
 # /healthz for the Railway healthcheck (private network only).

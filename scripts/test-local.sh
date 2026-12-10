@@ -10,10 +10,14 @@
 # 3. Waits for /api/status, then checks the Webapp, the sign-in gate, the
 #    session token, the WebSocket endpoints and the ts.net Host header.
 #
-# Optional real-tailnet test: export TS_AUTHKEY (use an EPHEMERAL, tagged,
-# pre-authorized key) to also build and boot the tailscale service on a shared
-# Docker network and check that `tailscale serve` comes up. If this machine is
-# on the same tailnet, it also fetches https://<node>.ts.net/api/status.
+# 4. Boots the tailscale service and checks the zero-config first boot: a
+#    Tailscale login link in the logs, /healthz 503 until sign-in, root-only state.
+#
+# Optional real-tailnet test: TS_INTERACTIVE=1 prints the login link and waits
+# for you to open it (or export TS_AUTHKEY for an unattended run). It then checks
+# that `tailscale serve` comes up and, if this machine is on the same tailnet,
+# fetches https://<node>.ts.net/api/status. The test machine is logged out at
+# the end; remove it from the Tailscale admin console afterwards.
 #
 # Exits non-zero on the first failed check. Containers and volumes are removed
 # on exit unless KEEP=1.
@@ -21,7 +25,9 @@
 # Environment:
 #   TEST_PORT     host port for the Webapp (default 19120)
 #   BOOT_TIMEOUT  seconds to wait for /api/status (default 300)
-#   TS_AUTHKEY    enables the tailscale part (optional)
+#   TS_INTERACTIVE=1  real tailnet test via the login link (optional)
+#   TS_AUTHKEY        real tailnet test with an auth key (optional)
+#   TS_LOGIN_TIMEOUT  seconds to wait for sign-in (default 600)
 #   TS_HOSTNAME   node name for the tailscale part (default hermes-test-<random>)
 #   KEEP=1        keep containers/volumes for inspection
 # pass() always returns 0, so `cond && pass .. || fail ..` is a safe if/else.
@@ -240,58 +246,82 @@ printf '%s' "$logs" | grep -q 'cron scheduler' \
     && pass "gateway started with the cron scheduler" || fail "cron scheduler banner missing"
 
 # --------------------------------------------------------------------------
-if [ -z "${TS_AUTHKEY:-}" ]; then
-    step "Tailscale (skipped: TS_AUTHKEY not set)"
-    docker build -q -t "$TS_IMAGE" "$ROOT/tailscale" >/dev/null || fail "docker build tailscale"
-    pass "built $TS_IMAGE"
-    out="$(docker run --rm -e HERMES_PRIVATE_HOST=hermes "$TS_IMAGE" 2>&1 || true)"
-    printf '%s' "$out" | grep -q 'no node state' \
-        && pass "refuses to start without TS_AUTHKEY or node state" \
-        || fail "tailscale entrypoint did not refuse a missing key: $out"
-else
-    step "Tailscale (real tailnet)"
-    TS_HOSTNAME="${TS_HOSTNAME:-hermes-test-${RUN_ID}}"
-    docker build -q -t "$TS_IMAGE" "$ROOT/tailscale" >/dev/null || fail "docker build tailscale"
-    pass "built $TS_IMAGE"
-    docker volume create "$TS_VOL" >/dev/null
-    docker run -d --name "$TS_NAME" --network "$NET" \
-        -v "$TS_VOL:/var/lib/tailscale" \
-        -e TS_AUTHKEY -e TS_HOSTNAME="$TS_HOSTNAME" \
-        -e HERMES_PRIVATE_HOST=hermes -e HERMES_PORT=9120 \
-        "$TS_IMAGE" >/dev/null || fail "docker run tailscale"
-    pass "container $TS_NAME started"
+step "Tailscale service"
+TS_HOSTNAME="${TS_HOSTNAME:-hermes-test-${RUN_ID}}"
+docker build -q -t "$TS_IMAGE" "$ROOT/tailscale" >/dev/null || fail "docker build tailscale"
+pass "built $TS_IMAGE"
+docker volume create "$TS_VOL" >/dev/null
+ts_env=(-e TS_HOSTNAME="$TS_HOSTNAME" -e HERMES_PRIVATE_HOST=hermes)
+[ -n "${TS_AUTHKEY:-}" ] && ts_env+=(-e TS_AUTHKEY)
+docker run -d --name "$TS_NAME" --network "$NET" -v "$TS_VOL:/var/lib/tailscale" \
+    "${ts_env[@]}" "$TS_IMAGE" >/dev/null || fail "docker run tailscale"
+pass "container $TS_NAME started"
 
+healthz() {
+    { docker exec "$TS_NAME" wget -q -S -O /dev/null http://127.0.0.1:9002/healthz 2>&1 || true; } \
+        | awk '/HTTP\//{print $2; exit}'
+}
+
+login_url=""
+if [ -z "${TS_AUTHKEY:-}" ]; then
+    for _ in $(seq 1 30); do
+        login_url="$(docker logs "$TS_NAME" 2>&1 | grep -A4 'ACTION NEEDED: add this machine' \
+            | grep -o 'https://login.tailscale.com/a/[A-Za-z0-9]*' | tail -n1 || true)"
+        [ -n "$login_url" ] && break
+        sleep 2
+    done
+    [ -n "$login_url" ] && pass "first boot prints a Tailscale login link (zero config)" \
+        || { docker logs --tail 40 "$TS_NAME" >&2; fail "no login link in the tailscale logs"; }
+    code="$(healthz)"
+    [ "$code" = 503 ] && pass "/healthz -> 503 until signed in" || fail "/healthz before login -> $code (want 503)"
+fi
+
+perms="$(docker exec "$TS_NAME" stat -c '%a %U' /var/lib/tailscale)"
+[ "$perms" = "700 root" ] && pass "state dir is 0700 root" || fail "state dir perms: $perms"
+
+if [ -z "${TS_AUTHKEY:-}" ] && [ "${TS_INTERACTIVE:-0}" != 1 ]; then
+    echo "  note real tailnet test skipped: set TS_INTERACTIVE=1 (sign in with the link) or TS_AUTHKEY."
+else
+    if [ -n "$login_url" ]; then
+        printf '\n  >>> Open this link to add the test machine to your tailnet:\n\n      %s\n\n' "$login_url"
+        printf '  ..   waiting for sign-in (up to %ss)' "${TS_LOGIN_TIMEOUT:-600}"
+    fi
     fqdn=""
-    for _ in $(seq 1 60); do
-        st="$(docker exec "$TS_NAME" tailscale status --json 2>/dev/null || true)"
+    deadline=$(( $(date +%s) + ${TS_LOGIN_TIMEOUT:-600} ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        st="$(docker exec "$TS_NAME" tailscale status --json --peers=false 2>/dev/null || true)"
         if printf '%s' "$st" | jq -e '.BackendState == "Running"' >/dev/null 2>&1; then
             fqdn="$(printf '%s' "$st" | jq -r '.Self.DNSName' | sed 's/\.$//')"
             break
         fi
-        sleep 2
+        [ -n "$login_url" ] && printf '.'
+        sleep 3
     done
-    [ -n "$fqdn" ] && pass "node Running as $fqdn" || { docker logs --tail 40 "$TS_NAME" >&2; fail "tailscale node not Running after 120s"; }
+    [ -n "$login_url" ] && echo
+    [ -n "$fqdn" ] && pass "node Running as $fqdn" || { docker logs --tail 40 "$TS_NAME" >&2; fail "tailscale node not Running"; }
 
     serve=""
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 100); do
         serve="$(docker exec "$TS_NAME" tailscale serve status --json 2>/dev/null || true)"
         printf '%s' "$serve" | jq -e --arg h "${fqdn}:443" '.Web[$h].Handlers["/"].Proxy == "http://hermes:9120"' >/dev/null 2>&1 && break
-        serve=""; sleep 2
+        serve=""; sleep 3
     done
-    [ -n "$serve" ] && pass "tailscale serve: https://${fqdn} -> http://hermes:9120" || fail "tailscale serve config not applied"
+    [ -n "$serve" ] && pass "tailscale serve: https://${fqdn} -> http://hermes:9120" \
+        || { docker logs --tail 40 "$TS_NAME" >&2; fail "tailscale serve not applied (HTTPS certificates enabled on the tailnet?)"; }
 
-    code="$(docker exec "$TS_NAME" wget -q -S -O /dev/null "http://hermes:9120/api/status" 2>&1 | awk '/HTTP\//{print $2; exit}')"
+    code="$(healthz)"
+    [ "$code" = 200 ] && pass "/healthz -> 200 once signed in" || fail "/healthz after login -> $code"
+    code="$({ docker exec "$TS_NAME" wget -q -S -O /dev/null "http://hermes:9120/api/status" 2>&1 || true; } | awk '/HTTP\//{print $2; exit}')"
     [ "$code" = 200 ] && pass "tailscale container reaches hermes over the private network" || fail "tailscale -> hermes: $code"
+    docker logs "$TS_NAME" 2>&1 | grep -q 'Hermes is ready on your tailnet' \
+        && pass "logs show the ready banner with the ts.net URL" || fail "ready banner missing"
 
-    perms="$(docker exec "$TS_NAME" stat -c '%a %U' /var/lib/tailscale)"
-    [ "$perms" = "700 root" ] && pass "state dir is 0700 root" || fail "state dir perms: $perms"
-
-    code="$(curl -s -o /dev/null -m 60 -w '%{http_code}' "https://${fqdn}/api/status" || true)"
+    code="$(curl -s -o /dev/null -m 90 -w '%{http_code}' "https://${fqdn}/api/status" || true)"
     if [ "$code" = 200 ]; then
         pass "https://${fqdn}/api/status -> 200 over the tailnet (valid ts.net cert)"
     else
         echo "  note this machine could not reach https://${fqdn} (HTTP $code)."
-        echo "       That is expected if it is not on the same tailnet, or HTTPS certificates are disabled."
+        echo "       Expected if it is not on the same tailnet."
     fi
 fi
 

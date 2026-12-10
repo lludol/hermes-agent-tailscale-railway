@@ -1,71 +1,101 @@
 #!/bin/sh
 # shellcheck shell=sh
 #
-# Entrypoint for the tailscale service. Validates the environment, renders the
-# `tailscale serve` config (HTTPS on <TS_HOSTNAME>.<tailnet>.ts.net -> Hermes on
-# the Railway private network), then execs the image's containerboot.
+# Entrypoint for the tailscale service. Zero configuration:
 #
-# Environment:
-#   TS_AUTHKEY          auth key, needed only until the node state exists on the
-#                       volume (TS_AUTH_ONCE=true). Use a tagged, pre-authorized,
-#                       single-use key and delete it after the first boot.
-#   TS_HOSTNAME         MagicDNS name of the node (default: hermes).
-#   HERMES_PRIVATE_HOST Hermes private hostname, e.g. ${{hermes.RAILWAY_PRIVATE_DOMAIN}}.
-#   HERMES_PORT         Hermes Webapp port (default: 9120).
-#   TS_STATE_DIR        node state directory, on a Railway volume (default /var/lib/tailscale).
+#   1. First boot: tailscaled has no state, so this prints a Tailscale login link
+#      in the logs. Opening it adds this machine to your Tailscale account.
+#   2. `tailscale serve` exposes Hermes at https://<TS_HOSTNAME>.<tailnet>.ts.net.
+#      If HTTPS certificates are not enabled on the tailnet yet, the Tailscale
+#      CLI prints a link to enable them and waits.
+#   3. The node state lives on the volume, so later boots reconnect on their own.
+#
+# Environment (all optional):
+#   TS_HOSTNAME         MagicDNS name of the node (default: hermes)
+#   HERMES_PRIVATE_HOST Hermes private hostname (Railway reference
+#                       ${{hermes.RAILWAY_PRIVATE_DOMAIN}}; default: hermes.railway.internal)
+#   HERMES_PORT         Hermes Webapp port (default: 9120)
+#   TS_AUTHKEY          unattended login instead of the login link
 set -eu
 
 log() { echo "[hermes-ts] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
+banner() {
+    echo "[hermes-ts] ================================================================" >&2
+    for line in "$@"; do echo "[hermes-ts]  $line" >&2; done
+    echo "[hermes-ts] ================================================================" >&2
+}
 
 : "${TS_STATE_DIR:=/var/lib/tailscale}"
 : "${TS_SOCKET:=/var/run/tailscale/tailscaled.sock}"
-: "${TS_SERVE_CONFIG:=/run/hermes-ts/serve.json}"
+: "${TS_HOSTNAME:=hermes}"
+: "${HERMES_PRIVATE_HOST:=hermes.railway.internal}"
 : "${HERMES_PORT:=9120}"
+export TS_STATE_DIR TS_SOCKET TS_HOSTNAME
 
 # ---- state directory: root-only --------------------------------------------
-mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")" "$(dirname "$TS_SERVE_CONFIG")"
+mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")"
 chown root:root "$TS_STATE_DIR"
 chmod 0700 "$TS_STATE_DIR"
 
-# ---- auth -------------------------------------------------------------------
-# Accept TS_AUTH_KEY as an alias, like containerboot does.
-if [ -z "${TS_AUTHKEY:-}" ] && [ -n "${TS_AUTH_KEY:-}" ]; then
-    export TS_AUTHKEY="$TS_AUTH_KEY"
-fi
-if [ -s "$TS_STATE_DIR/tailscaled.state" ]; then
-    log "existing node state found in $TS_STATE_DIR; reusing node identity"
-    if [ -n "${TS_AUTHKEY:-}" ]; then
-        log "TS_AUTHKEY is still set. With TS_AUTH_ONCE=true it is not used again;"
-        log "you can delete the variable (and the key in the Tailscale admin console)."
-    fi
-elif [ -z "${TS_AUTHKEY:-}" ] && [ -z "${TS_CLIENT_ID:-}" ]; then
-    die "no node state in $TS_STATE_DIR and no TS_AUTHKEY. Set TS_AUTHKEY (tagged, pre-authorized, single-use) and redeploy. Is the volume mounted at $TS_STATE_DIR?"
-fi
-
 # ---- serve target -----------------------------------------------------------
-[ -n "${HERMES_PRIVATE_HOST:-}" ] || die "HERMES_PRIVATE_HOST is empty. Set it to \${{hermes.RAILWAY_PRIVATE_DOMAIN}} (Railway reference variable)."
 case "$HERMES_PRIVATE_HOST" in
-    *[!A-Za-z0-9.-]*) die "HERMES_PRIVATE_HOST='$HERMES_PRIVATE_HOST' must be a bare hostname (no scheme, port or path)." ;;
+    ''|*[!A-Za-z0-9.-]*) die "HERMES_PRIVATE_HOST='$HERMES_PRIVATE_HOST' must be a bare hostname (no scheme, port or path)." ;;
 esac
 case "$HERMES_PORT" in
     ''|*[!0-9]*) die "HERMES_PORT='$HERMES_PORT' is not a number." ;;
 esac
 target="http://${HERMES_PRIVATE_HOST}:${HERMES_PORT}"
 
-# ${TS_CERT_DOMAIN} is substituted by containerboot with the node's ts.net FQDN.
-# tailscale serve keeps the incoming Host header and adds X-Forwarded-Proto/-For.
-umask 077
-cat > "$TS_SERVE_CONFIG" <<EOF
-{
-  "TCP": { "443": { "HTTPS": true } },
-  "Web": {
-    "\${TS_CERT_DOMAIN}:443": {
-      "Handlers": { "/": { "Proxy": "${target}" } }
-    }
-  }
-}
-EOF
-log "serve: https://${TS_HOSTNAME:-hermes}.<tailnet>.ts.net -> ${target}"
+if [ -s "$TS_STATE_DIR/tailscaled.state" ]; then
+    log "existing node state found; reusing this machine's identity"
+fi
+
+# ---- login link, serve, ready banner (runs beside containerboot) ------------
+ts() { tailscale --socket="$TS_SOCKET" "$@"; }
+json_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n1; }
+
+(
+    shown_url=""
+    # Wait for login (no time limit: the link stays valid until used).
+    while :; do
+        st="$(ts status --json --peers=false 2>/dev/null || true)"
+        state="$(printf '%s' "$st" | json_field BackendState)"
+        [ "$state" = "Running" ] && break
+        url="$(printf '%s' "$st" | json_field AuthURL)"
+        if [ -n "$url" ] && [ "$url" != "$shown_url" ]; then
+            banner "ACTION NEEDED: add this machine to your Tailscale account." \
+                   "Open this link and sign in to Tailscale:" \
+                   "" \
+                   "    $url" \
+                   "" \
+                   "Waiting for you to sign in..."
+            shown_url="$url"
+        fi
+        sleep 3
+    done
+
+    # Serve Hermes over HTTPS on the node's ts.net name. The CLI prints an
+    # "enable HTTPS" link and waits if the tailnet does not allow it yet.
+    if ! ts status --json --peers=false 2>/dev/null | grep -q '"https"'; then
+        banner "ACTION NEEDED (once per tailnet): allow HTTPS certificates." \
+               "Open the link Tailscale prints below and click Enable." \
+               "Hermes becomes reachable right after."
+    fi
+    log "configuring tailscale serve: https://<this machine>:443 -> $target"
+    until ts serve --bg --yes --https=443 "$target" >&2; do
+        log "tailscale serve failed; retrying in 10s"
+        sleep 10
+    done
+
+    fqdn="$(ts status --json --peers=false 2>/dev/null | json_field DNSName)"
+    fqdn="${fqdn%.}"
+    banner "Hermes is ready on your tailnet:" \
+           "" \
+           "    https://${fqdn:-$TS_HOSTNAME.<tailnet>.ts.net}" \
+           "" \
+           "Hermes Desktop: Settings > Machines > Add connection > Remote machine." \
+           "Sign-in values are in the hermes service's Railway variables."
+) &
 
 exec /usr/local/bin/containerboot "$@"
