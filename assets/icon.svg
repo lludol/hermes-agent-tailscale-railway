@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Hermes Agent, private over Tailscale">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e1b4b"/>
+      <stop offset="1" stop-color="#0b1020"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fde68a"/>
+      <stop offset="1" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+
+  <!-- background -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+
+  <!-- shield: private -->
+  <path d="M256 64 L414 120 V244 C414 344 348 414 256 448 C164 414 98 344 98 244 V120 Z"
+        fill="#111833" stroke="url(#gold)" stroke-width="14" stroke-linejoin="round"/>
+
+  <!-- caduceus: Hermes -->
+  <g fill="none" stroke="url(#gold)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- wings -->
+    <path d="M244 150 C214 132 180 128 146 138 C170 146 188 152 204 162 C186 160 166 162 148 170 C176 174 200 178 222 188 C230 178 238 164 244 150 Z" stroke-width="8" fill="url(#gold)"/>
+    <path d="M268 150 C298 132 332 128 366 138 C342 146 324 152 308 162 C326 160 346 162 364 170 C336 174 312 178 290 188 C282 178 274 164 268 150 Z" stroke-width="8" fill="url(#gold)"/>
+    <!-- staff -->
+    <line x1="256" y1="140" x2="256" y2="396" stroke-width="14"/>
+    <circle cx="256" cy="128" r="16" fill="url(#gold)" stroke="none"/>
+    <!-- two serpents -->
+    <path d="M256 384 C206 364 206 330 256 314 C306 298 306 262 256 246 C220 234 214 210 236 196" stroke-width="12"/>
+    <path d="M256 384 C306 364 306 330 256 314 C206 298 206 262 256 246 C292 234 298 210 276 196" stroke-width="12"/>
+  </g>
+</svg>

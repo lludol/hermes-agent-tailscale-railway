@@ -3,5 +3,6 @@
   "description": "Private Hermes Agent over Tailscale. No public URL, zero config.",
   "category": "AI/ML",
   "overview": "README.md",
-  "code": "dKaoT3"
+  "code": "dKaoT3",
+  "image": "https://raw.githubusercontent.com/lludol/hermes-agent-tailscale-railway/main/assets/icon.png"
 }
