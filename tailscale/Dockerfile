@@ -26,11 +26,16 @@ RUN chmod 0755 /usr/local/bin/hermes-ts-entrypoint
 # TS_BOOT_TIMEOUT: how long `tailscale up` waits for the login link to be used
 # (containerboot default 60s would restart the container and issue a new link
 # every minute). Matches the 30-minute Railway healthcheck window.
+# TS_DEBUG_MTU: Railway drops UDP packets above ~1280 bytes on the direct
+# path. With Tailscale's default 1280 MTU (1360 on the wire), pings and small
+# requests work but TLS handshakes and page loads stall. 1200 keeps every
+# packet within 1280 bytes on the wire.
 ENV TS_STATE_DIR=/var/lib/tailscale \
     TS_SOCKET=/var/run/tailscale/tailscaled.sock \
     TS_USERSPACE=true \
     TS_AUTH_ONCE=true \
     TS_BOOT_TIMEOUT=30m \
+    TS_DEBUG_MTU=1200 \
     TS_ACCEPT_DNS=false \
     TS_ENABLE_HEALTH_CHECK=true \
     TS_LOCAL_ADDR_PORT=[::]:9002 \
