@@ -42,23 +42,29 @@ export default defineRailway(() => {
     },
     env: {
       // Webapp port (bound to "::" by the init script) and healthcheck port.
-      PORT: HERMES_WEBAPP_PORT,
+      PORT: {
+        value: HERMES_WEBAPP_PORT,
+        description: "Port the Hermes Webapp listens on. Also used by the Railway healthcheck.",
+      },
 
       // Sign-in providers. Username/password for the browser and the Desktop
       // "Sign in" option; session token for the Desktop "Session token" option.
-      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: "admin",
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: {
+        value: "admin",
+        description: 'Username to sign in from the browser or Hermes Desktop ("Sign in").',
+      },
       HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: {
         generator: "${{secret(32)}}",
-        description: "Webapp / Desktop sign-in password (username: HERMES_DASHBOARD_BASIC_AUTH_USERNAME)",
+        description: 'Password to sign in from the browser or Hermes Desktop ("Sign in").',
       },
       HERMES_DASHBOARD_BASIC_AUTH_SECRET: {
         generator: '${{secret(64, "abcdef0123456789")}}',
         isSealed: true,
-        description: "Session signing key; keeps sign-ins valid across restarts",
+        description: "Key that signs login sessions, keeping you signed in across restarts.",
       },
       HERMES_DASHBOARD_SESSION_TOKEN: {
         generator: '${{secret(64, "abcdef0123456789")}}',
-        description: "Paste into Hermes Desktop > Remote machine > Session token",
+        description: 'Token for Hermes Desktop\'s "Session token" connection option.',
       },
     },
   });
@@ -82,10 +88,25 @@ export default defineRailway(() => {
       "/var/lib/tailscale": tailscaleState,
     },
     env: {
-      PORT: TAILSCALE_HEALTH_PORT,
-      TS_HOSTNAME: "hermes",
+      PORT: {
+        value: TAILSCALE_HEALTH_PORT,
+        description: "Port of the Tailscale health endpoint (/healthz) used by the Railway healthcheck.",
+      },
+      HERMES_PORT: {
+        value: HERMES_WEBAPP_PORT,
+        description: "Port of the Hermes Webapp that Tailscale forwards traffic to.",
+      },
+      TS_HOSTNAME: {
+        value: "hermes",
+        description: "Tailscale machine name. Your URL is https://<TS_HOSTNAME>.<tailnet>.ts.net.",
+      },
       HERMES_PRIVATE_HOST: hermes.env.RAILWAY_PRIVATE_DOMAIN,
-      HERMES_PORT: HERMES_WEBAPP_PORT,
+      // Template editor default: 30 minutes to open the login link (matches
+      // TS_BOOT_TIMEOUT in tailscale/Dockerfile). Same value as healthcheckTimeout.
+      RAILWAY_HEALTHCHECK_TIMEOUT_SEC: {
+        value: "1800",
+        description: "Time (30 min) to open the Tailscale login link in the logs before the deploy fails.",
+      },
     },
   });
 
