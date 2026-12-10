@@ -51,10 +51,6 @@ case "$HERMES_PORT" in
 esac
 target="http://${HERMES_PRIVATE_HOST}:${HERMES_PORT}"
 
-if [ -s "$TS_STATE_DIR/tailscaled.state" ]; then
-    log "existing node state found; reusing this machine's identity"
-fi
-
 # ---- login link, serve, ready banner (runs beside containerboot) ------------
 ts() { tailscale --socket="$TS_SOCKET" "$@"; }
 json_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n1; }
@@ -103,4 +99,19 @@ json_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n1; }
            "Sign-in values are in the hermes service's Railway variables."
 ) &
 
-exec /usr/local/bin/containerboot "$@"
+# Show the login link ONCE, in the banner above: drop the copies that
+# tailscaled and `tailscale up` print themselves. containerboot stays PID 1
+# (signals reach it directly); its output goes through a FIFO to this filter.
+fifo=/run/hermes-ts/containerboot.log
+mkdir -p "$(dirname "$fifo")"
+rm -f "$fifo"
+mkfifo "$fifo"
+(
+    while IFS= read -r line; do
+        case "$line" in
+            *login.tailscale.com/a/*|*"auth URL"*|*"AuthURL"*|"To authenticate, visit:"|"") continue ;;
+        esac
+        printf '%s\n' "$line"
+    done < "$fifo"
+) &
+exec /usr/local/bin/containerboot "$@" > "$fifo" 2>&1

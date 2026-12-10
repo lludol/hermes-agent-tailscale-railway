@@ -264,6 +264,7 @@ ts_env=(-e TS_HOSTNAME="$TS_HOSTNAME" -e HERMES_PRIVATE_HOST=hermes)
 [ -n "${TS_AUTHKEY:-}" ] && ts_env+=(-e TS_AUTHKEY)
 docker run -d --name "$TS_NAME" --network "$NET" -v "$TS_VOL:/var/lib/tailscale" \
     "${ts_env[@]}" "$TS_IMAGE" >/dev/null || fail "docker run tailscale"
+ts_started="$(date +%s)"
 pass "container $TS_NAME started"
 
 healthz() {
@@ -283,6 +284,18 @@ if [ -z "${TS_AUTHKEY:-}" ]; then
         || { docker logs --tail 40 "$TS_NAME" >&2; fail "no login link in the tailscale logs"; }
     code="$(healthz)"
     [ "$code" = 503 ] && pass "/healthz -> 503 until signed in" || fail "/healthz before login -> $code (want 503)"
+
+    # containerboot's default boot timeout (60s) would restart the container and
+    # replace the link every minute; TS_BOOT_TIMEOUT keeps one link valid.
+    printf '  ..   checking the login link survives past 60s'
+    while [ $(( $(date +%s) - ts_started )) -lt 75 ]; do printf '.'; sleep 5; done; echo
+    urls="$(docker logs "$TS_NAME" 2>&1 | grep -c 'login.tailscale.com/a/' || true)"
+    running="$(docker inspect -f '{{.State.Running}}' "$TS_NAME")"
+    [ "$running" = true ] && [ "$(docker inspect -f '{{.RestartCount}}' "$TS_NAME")" = 0 ] \
+        && pass "no restart after 75s: the login link stays valid" \
+        || fail "container restarted or stopped within 75s"
+    [ "$urls" = 1 ] && pass "the logs show the login link exactly once (in the ACTION NEEDED box)" \
+        || fail "login link appears $urls times in the logs (want exactly 1)"
 fi
 
 perms="$(docker exec "$TS_NAME" stat -c '%a %U' /var/lib/tailscale)"
