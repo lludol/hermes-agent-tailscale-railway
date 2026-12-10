@@ -43,6 +43,15 @@ TS_NAME="hermes-ts-test-${RUN_ID}"
 NET="hermes-test-net-${RUN_ID}"
 VOL="hermes-test-data-${RUN_ID}"
 TS_VOL="hermes-test-ts-${RUN_ID}"
+HS_NAME="hermes-hs-test-${RUN_ID}"
+E2E_NODE="hermes-e2e-node-${RUN_ID}"
+E2E_CLIENT="hermes-e2e-client-${RUN_ID}"
+E2E_SOCKS_PORT="${E2E_SOCKS_PORT:-11055}"
+# Plain upstream Tailscale image for the e2e client, read from tailscale/Dockerfile.
+dockerfile_arg() { sed -n "s/^ARG $2=//p" "$ROOT/$1/Dockerfile" | head -n1; }
+TS_UPSTREAM_IMAGE="tailscale/tailscale:$(dockerfile_arg tailscale TS_VERSION)@$(dockerfile_arg tailscale TS_DIGEST)"
+# Pinned like the Dockerfiles. Headscale: open-source Tailscale control server.
+HEADSCALE_IMAGE="headscale/headscale:v0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0"
 IMAGE="hermes-railway:test"
 TS_IMAGE="hermes-railway-tailscale:test"
 BASE="http://127.0.0.1:${TEST_PORT}"
@@ -71,7 +80,7 @@ cleanup() {
         docker exec "$TS_NAME" tailscale logout >/dev/null 2>&1 || true
         docker rm -f "$TS_NAME" >/dev/null 2>&1 || true
     fi
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" "$HS_NAME" "$E2E_NODE" "$E2E_CLIENT" >/dev/null 2>&1 || true
     docker volume rm "$VOL" "$TS_VOL" >/dev/null 2>&1 || true
     docker network rm "$NET" >/dev/null 2>&1 || true
     exit "$rc"
@@ -279,6 +288,67 @@ fi
 perms="$(docker exec "$TS_NAME" stat -c '%a %U' /var/lib/tailscale)"
 [ "$perms" = "700 root" ] && pass "state dir is 0700 root" || fail "state dir perms: $perms"
 
+# --------------------------------------------------------------------------
+step "Tailscale end-to-end (local Headscale, no Tailscale account)"
+# client node --tailnet--> our tailscale image (tailscale serve) --private net--> hermes.
+# Headscale cannot issue ts.net certificates, so serve listens on HTTP here
+# (TS_SERVE_ARGS=--http=80); production uses --https=443.
+docker run -d --name "$HS_NAME" --network "$NET" --network-alias headscale \
+    -v "$ROOT/scripts/e2e/headscale.yaml:/etc/headscale/config.yaml:ro" \
+    "$HEADSCALE_IMAGE" serve >/dev/null || fail "docker run headscale"
+hs_key=""
+for _ in $(seq 1 30); do
+    if docker exec "$HS_NAME" headscale users create e2e >/dev/null 2>&1 \
+        || docker exec "$HS_NAME" headscale users list -o json 2>/dev/null | jq -e '.[] | select(.name=="e2e")' >/dev/null 2>&1; then
+        uid="$(docker exec "$HS_NAME" headscale users list -o json | jq -r '.[] | select(.name=="e2e") | .id')"
+        hs_key="$(docker exec "$HS_NAME" headscale preauthkeys create --user "$uid" --reusable --expiration 1h 2>/dev/null | tail -n1)"
+        break
+    fi
+    sleep 1
+done
+[ -n "$hs_key" ] && pass "Headscale up, pre-auth key created" || fail "could not start Headscale"
+
+docker run -d --name "$E2E_NODE" --network "$NET" \
+    -e TS_AUTHKEY="$hs_key" -e TS_EXTRA_ARGS=--login-server=http://headscale:8080 \
+    -e TS_SERVE_ARGS=--http=80 -e HERMES_PRIVATE_HOST=hermes \
+    "$TS_IMAGE" >/dev/null || fail "docker run e2e node"
+docker run -d --name "$E2E_CLIENT" --network "$NET" -p "127.0.0.1:${E2E_SOCKS_PORT}:1055" \
+    -e TS_AUTHKEY="$hs_key" -e TS_EXTRA_ARGS=--login-server=http://headscale:8080 \
+    -e TS_HOSTNAME=client -e TS_SOCKS5_SERVER=:1055 -e TS_STATE_DIR=/tmp/ts \
+    "$TS_UPSTREAM_IMAGE" >/dev/null \
+    || fail "docker run e2e client"
+
+ready=0
+for _ in $(seq 1 60); do
+    docker logs "$E2E_NODE" 2>&1 | grep -q 'Hermes is ready on your tailnet' && { ready=1; break; }
+    sleep 2
+done
+[ "$ready" = 1 ] && pass "our tailscale image joined the tailnet and configured serve" \
+    || { docker logs --tail 40 "$E2E_NODE" >&2; fail "e2e node did not become ready"; }
+
+TAILNET_URL="http://hermes.hermes-e2e.test"
+socks=(--socks5-hostname "127.0.0.1:${E2E_SOCKS_PORT}")
+st=""
+for _ in $(seq 1 40); do
+    st="$(curl -s -m 10 "${socks[@]}" "${TAILNET_URL}/api/status" || true)"
+    printf '%s' "$st" | jq -e '.overall == "ok"' >/dev/null 2>&1 && break
+    st=""; sleep 3
+done
+[ -n "$st" ] && pass "client -> tailnet -> serve -> hermes: /api/status 200" \
+    || fail "Hermes not reachable through the tailnet"
+printf '%s' "$st" | jq -e '.auth_required == true' >/dev/null \
+    && pass "sign-in gate is on through the tailnet" || fail "auth_required not true through the tailnet"
+code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "${socks[@]}" -H 'Content-Type: application/json' \
+    -d "$login_body" "${TAILNET_URL}/auth/password-login" || true)"
+[ "$code" = 200 ] && pass "password sign-in through the tailnet -> 200" || fail "password sign-in through the tailnet -> $code"
+code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${socks[@]}" \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+    -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "${TAILNET_URL}/api/ws?token=${TOKEN}" || true)"
+[ "$code" = 101 ] && pass "Desktop WebSocket through the tailnet -> 101" || fail "WebSocket through the tailnet -> $code (want 101)"
+code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "${socks[@]}" "${TAILNET_URL}/api/auth/me" || true)"
+[ "$code" = 401 ] && pass "no credential through the tailnet -> 401" || fail "no credential through the tailnet -> $code"
+
+step "Real Tailscale account (optional)"
 if [ -z "${TS_AUTHKEY:-}" ] && [ "${TS_INTERACTIVE:-0}" != 1 ]; then
     echo "  note real tailnet test skipped: set TS_INTERACTIVE=1 (sign in with the link) or TS_AUTHKEY."
 else

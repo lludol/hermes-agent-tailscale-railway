@@ -1,0 +1,8 @@
+# Changelog
+
+Upstream upgrades are checked daily and tested automatically before they are published. When a new entry lands here, Railway shows an "update available" notice on your project.
+
+## Upgrades
+
+<!-- upgrades -->
+- 2026-12-10: Initial release with Hermes Agent v1.0.0 and Tailscale v1.106.4.

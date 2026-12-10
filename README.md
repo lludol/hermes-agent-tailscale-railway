@@ -20,8 +20,8 @@ Neither service has a public domain. Sign-in stays on (username/password or sess
 
 ## Dependencies for Hermes Agent (Private via Tailscale) Hosting
 
-- [Hermes Agent](https://github.com/NousResearch/hermes-agent) `v1.0.0` (Docker image `nousresearch/hermes-agent`, pinned by digest)
-- [Tailscale](https://tailscale.com) `v1.106.4` (Docker image `tailscale/tailscale`, pinned by digest), using userspace networking and `tailscale serve`
+- [Hermes Agent](https://github.com/NousResearch/hermes-agent), latest stable release (Docker image `nousresearch/hermes-agent`, pinned by digest)
+- [Tailscale](https://tailscale.com), latest stable release (Docker image `tailscale/tailscale`, pinned by digest), using userspace networking and `tailscale serve`
 - An LLM provider account (Nous Portal, OpenRouter, Anthropic, OpenAI, …)
 - [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop) on your computer, or any browser
 
@@ -153,8 +153,8 @@ On the Hobby plan ($5/month, which includes $5 of usage), billed per minute:
 | hermes memory | 0.4–1 GB (more while browser tools run) | $4–10 |
 | hermes CPU | ~0.02–0.05 vCPU average | $0.40–1 |
 | tailscale | ~50 MB RAM, ~0.01 vCPU | ~$0.70 |
-| volumes | 1–5 GB + 0.1 GB at $0.15/GB | $0.15–0.75 |
-| **Total** | | **≈ $5–12 / month** |
+| volumes + daily backups | 1–5 GB + 0.1 GB, plus backups, at $0.15/GB | $0.30–1.50 |
+| **Total** | | **≈ $5–13 / month** |
 
 LLM usage is billed separately by your provider.
 
@@ -162,7 +162,20 @@ LLM usage is billed separately by your provider.
 
 ## Upgrades
 
-TODO
+- **Checked daily.** New stable releases of Hermes Agent and Tailscale are picked up automatically. Release candidates and canary builds are skipped.
+- **Tested before you see them.** Each upgrade runs the full test suite before it is published: Hermes boot, browser and Desktop sign-in, the Desktop API, cron, and an end-to-end Tailscale test. Major Hermes versions are also reviewed by hand.
+- **You decide when to apply.** When an upgrade is published, Railway shows an **update available** notice on your project. Apply it when it suits you. The [changelog](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/CHANGELOG.md) lists every upgrade with links to the upstream release notes.
+- **Your data stays.** Chats, memory, skills and settings live on the Hermes volume. Hermes migrates its configuration automatically on the first boot of a new version.
+
+### Backups
+
+The **hermes** volume is backed up **daily**, so you can roll back if an upgrade ever goes wrong. Keep backups on:
+
+1. Open the **hermes** service → **Backups**.
+2. Check that the schedule includes **Daily**. If not, enable it.
+3. To roll back, restore the latest backup taken before the upgrade, then open **Deployments** and use **Rollback** on the previous deployment.
+
+Backups are billed at Railway's volume storage rate. The tailscale volume needs no backup: if it is lost, you sign the machine in again with a new login link.
 
 ---
 

@@ -35,8 +35,10 @@ export default defineRailway(() => {
       restartPolicyType: "ON_FAILURE",
       restartPolicyMaxRetries: 10,
     },
+    // Daily backups: Hermes migrates its data forward on upgrades, so a backup
+    // is the way back. Railway keeps them under the service's Backups tab.
     volumeMounts: {
-      "/opt/data": hermesData,
+      "/opt/data": { ...hermesData, backupSchedules: ["DAILY"] },
     },
     env: {
       // Webapp port (bound to "::" by the init script) and healthcheck port.

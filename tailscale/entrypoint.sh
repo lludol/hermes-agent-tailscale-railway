@@ -16,6 +16,9 @@
 #                       ${{hermes.RAILWAY_PRIVATE_DOMAIN}}; default: hermes.railway.internal)
 #   HERMES_PORT         Hermes Webapp port (default: 9120)
 #   TS_AUTHKEY          unattended login instead of the login link
+#   TS_SERVE_ARGS       listener flags for `tailscale serve` (default: --https=443).
+#                       The CI end-to-end test uses --http=80 with a local
+#                       Headscale control server, which cannot issue ts.net certs.
 set -eu
 
 log() { echo "[hermes-ts] $*" >&2; }
@@ -31,6 +34,7 @@ banner() {
 : "${TS_HOSTNAME:=hermes}"
 : "${HERMES_PRIVATE_HOST:=hermes.railway.internal}"
 : "${HERMES_PORT:=9120}"
+: "${TS_SERVE_ARGS:=--https=443}"
 export TS_STATE_DIR TS_SOCKET TS_HOSTNAME
 
 # ---- state directory: root-only --------------------------------------------
@@ -77,13 +81,14 @@ json_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n1; }
 
     # Serve Hermes over HTTPS on the node's ts.net name. The CLI prints an
     # "enable HTTPS" link and waits if the tailnet does not allow it yet.
-    if ! ts status --json --peers=false 2>/dev/null | grep -q '"https"'; then
+    if [ "$TS_SERVE_ARGS" = "--https=443" ] && ! ts status --json --peers=false 2>/dev/null | grep -q '"https"'; then
         banner "ACTION NEEDED (once per tailnet): allow HTTPS certificates." \
                "Open the link Tailscale prints below and click Enable." \
                "Hermes becomes reachable right after."
     fi
-    log "configuring tailscale serve: https://<this machine>:443 -> $target"
-    until ts serve --bg --yes --https=443 "$target" >&2; do
+    log "configuring tailscale serve ($TS_SERVE_ARGS) -> $target"
+    # shellcheck disable=SC2086 # TS_SERVE_ARGS holds one or more flags
+    until ts serve --bg --yes $TS_SERVE_ARGS "$target" >&2; do
         log "tailscale serve failed; retrying in 10s"
         sleep 10
     done

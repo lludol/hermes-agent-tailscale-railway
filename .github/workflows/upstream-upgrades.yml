@@ -1,0 +1,36 @@
+name: Upstream upgrades
+
+# Daily check for new stable Hermes Agent and Tailscale releases.
+# Opens one PR per component; patch/minor upgrades auto-merge once CI passes,
+# major upgrades wait for a human. See scripts/upstream-upgrade.sh.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-upgrades
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # UPGRADE_BOT_TOKEN: fine-grained token for this repository only, with
+      # Contents and Pull requests read/write. GITHUB_TOKEN cannot be used:
+      # PRs it opens do not trigger CI, so they could never auto-merge.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPGRADE_BOT_TOKEN }}
+
+      - name: Upgrade pinned images
+        env:
+          GH_TOKEN: ${{ secrets.UPGRADE_BOT_TOKEN }}
+        run: scripts/upstream-upgrade.sh hermes tailscale
