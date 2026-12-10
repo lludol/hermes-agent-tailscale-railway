@@ -165,6 +165,9 @@ printf '%s' "$logs" | grep -q 'not PID 1' && fail "entrypoint fell back to the n
 host="$(docker exec "$NAME" hermes config get webapp.host 2>/dev/null | tail -1 | tr -d "'\" ")"
 [ "$host" = "::" ] && pass "config.yaml webapp.host = ::" || fail "webapp.host is '$host'"
 
+docker exec -u hermes -e HOME=/opt/data "$NAME" hermes tools list 2>/dev/null | grep -qE 'disabled +browser' \
+    && pass "browser toolset disabled (Railway forbids Chromium's sandbox; no --no-sandbox)" \
+    || fail "browser toolset is not disabled"
 owner="$(docker exec "$NAME" stat -c '%U' /opt/data/config.yaml)"
 [ "$owner" = "hermes" ] && pass "config.yaml owned by hermes" || fail "config.yaml owned by $owner"
 

@@ -12,6 +12,11 @@
 # environments). The listener is reached only by the tailscale service: neither
 # service has a public domain.
 #
+# The browser toolset is turned off for every session (agent.disabled_toolsets):
+# Railway does not allow Chromium's sandbox for a non-root user, and this
+# template does not run Chromium with --no-sandbox. Other entries the user puts
+# in agent.disabled_toolsets are kept.
+#
 # Sign-in is NOT configured here: the bundled providers read
 # HERMES_DASHBOARD_BASIC_AUTH_* and HERMES_DASHBOARD_SESSION_TOKEN from the
 # environment. A non-loopback bind always engages the sign-in gate, and the
@@ -36,13 +41,34 @@ esac
 webapp="{\"enabled\": true, \"host\": \"::\", \"port\": $port, \"public_url\": \"\"}"
 
 # Run as the hermes user when we are root (cont-init path), so nothing under
-# /opt/data ends up root-owned. --force replaces the whole section.
-if [ "$(id -u)" = 0 ]; then
-    s6-setuidgid hermes hermes config set --force webapp "$webapp" >/dev/null
-else
-    hermes config set --force webapp "$webapp" >/dev/null
-fi
+# /opt/data ends up root-owned.
+hermes_cli() {
+    if [ "$(id -u)" = 0 ]; then
+        s6-setuidgid hermes hermes "$@"
+    else
+        hermes "$@"
+    fi
+}
+
+# --force replaces the whole section.
+hermes_cli config set --force webapp "$webapp" >/dev/null
 log "webapp: host=:: port=$port"
+
+disabled="$(hermes_cli config get --json agent.disabled_toolsets 2>/dev/null || echo '[]')"
+merged="$(printf '%s' "$disabled" | "${HERMES_PYTHON:-/opt/hermes/.venv/bin/python}" -I -c '
+import json, sys
+try:
+    current = json.load(sys.stdin)
+except ValueError:
+    current = []
+if not isinstance(current, list):
+    current = []
+print(json.dumps(current if "browser" in current else current + ["browser"]))
+')"
+if [ "$merged" != "$disabled" ]; then
+    hermes_cli config set agent.disabled_toolsets "$merged" >/dev/null
+fi
+log "browser toolset: disabled (agent.disabled_toolsets=$merged)"
 
 if [ -z "${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}" ] && [ -z "${HERMES_DASHBOARD_SESSION_TOKEN:-}" ]; then
     log "WARNING: neither HERMES_DASHBOARD_BASIC_AUTH_* nor HERMES_DASHBOARD_SESSION_TOKEN is set."

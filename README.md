@@ -138,6 +138,7 @@ To change the password or token, edit the variable and redeploy **hermes**.
 - **Sign-in stays on.** The Webapp listens on a non-loopback address, which always engages Hermes' sign-in gate. Hermes treats username/password as fine only on a trusted network or behind a VPN, which is what Tailscale provides here.
 - **The Tailscale machine cannot reach your other devices.** It runs in userspace mode with no outbound proxy, so nothing in either container can open connections into your tailnet. It only answers HTTPS on port 443.
 - **The login link only appears in your Railway logs.** The first person to open it decides which Tailscale account the machine joins, so don't share deploy logs before you've signed in. The Hermes password still protects the agent either way.
+- **Browser automation is turned off.** Railway doesn't allow Chromium's security sandbox for a non-root process, and this template won't run Chromium without it. Hermes' browser tool is therefore disabled for every session (`agent.disabled_toolsets`). Web search and page extraction still work, because they don't need a local browser.
 - **Tailscale state is root-only** (`0700`, in the tailscale container and volume), out of reach of the `hermes` user and the agent.
 - **The agent can read its own environment.** Hermes has a terminal tool, so it can see its own sign-in variables. This crosses no trust boundary, because the agent already controls its own data. No Tailscale credential is ever stored on the hermes service.
 - **Optional hardening for shared tailnets:** if other people share your tailnet, restrict who can reach the `hermes` machine in your [access controls](https://login.tailscale.com/admin/acls).
@@ -203,6 +204,9 @@ Copy the values again from the **hermes** service's Variables tab. The username 
 
 **Signed out after every restart**
 `HERMES_DASHBOARD_BASIC_AUTH_SECRET` must stay set. The template generates it.
+
+**Hermes says browser automation is unavailable**
+This is on purpose: see [Security](#security). Railway blocks Chromium's sandbox, and running Chromium without it would be unsafe. Hermes can still search the web and read pages without a browser.
 
 **Deploy fails with an image-size error**
 The Hermes image is about 4.7 GB. Use the Hobby plan or higher.
