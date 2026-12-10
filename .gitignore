@@ -8,6 +8,7 @@
 # Railway CLI local state
 .railway/*
 !.railway/railway.ts
+!.railway/template.json
 
 # Node (Railway IaC SDK)
 node_modules/

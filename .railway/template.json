@@ -1,0 +1,7 @@
+{
+  "name": "Hermes Agent (Private via Tailscale)",
+  "description": "Private Hermes Agent over Tailscale. No public URL, zero config.",
+  "category": "AI/ML",
+  "overview": "README.md",
+  "code": "dKaoT3"
+}
