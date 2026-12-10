@@ -1,0 +1,18 @@
+{
+  "name": "hermes-agent-tailscale-railway",
+  "private": true,
+  "description": "Railway Infrastructure as Code (.railway/railway.ts) for hermes-agent-tailscale-railway",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check:iac": "tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck .railway/railway.ts",
+    "test:local": "scripts/test-local.sh"
+  },
+  "devDependencies": {
+    "railway": "3.21.0",
+    "typescript": "5.9.3"
+  }
+}

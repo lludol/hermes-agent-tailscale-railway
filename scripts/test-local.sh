@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+#
+# Local smoke test for hermes-agent-tailscale-railway.
+#
+#   scripts/test-local.sh
+#
+# 1. Builds the hermes image (hermes/Dockerfile).
+# 2. Boots it WITHOUT Tailscale on 127.0.0.1:$TEST_PORT, with throwaway secrets
+#    and a temporary volume.
+# 3. Waits for /api/status, then checks the Webapp, the sign-in gate, the
+#    session token, the WebSocket endpoints and the ts.net Host header.
+#
+# Optional real-tailnet test: export TS_AUTHKEY (use an EPHEMERAL, tagged,
+# pre-authorized key) to also build and boot the tailscale service on a shared
+# Docker network and check that `tailscale serve` comes up. If this machine is
+# on the same tailnet, it also fetches https://<node>.ts.net/api/status.
+#
+# Exits non-zero on the first failed check. Containers and volumes are removed
+# on exit unless KEEP=1.
+#
+# Environment:
+#   TEST_PORT     host port for the Webapp (default 19120)
+#   BOOT_TIMEOUT  seconds to wait for /api/status (default 300)
+#   TS_AUTHKEY    enables the tailscale part (optional)
+#   TS_HOSTNAME   node name for the tailscale part (default hermes-test-<random>)
+#   KEEP=1        keep containers/volumes for inspection
+# pass() always returns 0, so `cond && pass .. || fail ..` is a safe if/else.
+# shellcheck disable=SC2015
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEST_PORT="${TEST_PORT:-19120}"
+BOOT_TIMEOUT="${BOOT_TIMEOUT:-300}"
+RUN_ID="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+NAME="hermes-test-${RUN_ID}"
+TS_NAME="hermes-ts-test-${RUN_ID}"
+NET="hermes-test-net-${RUN_ID}"
+VOL="hermes-test-data-${RUN_ID}"
+TS_VOL="hermes-test-ts-${RUN_ID}"
+IMAGE="hermes-railway:test"
+TS_IMAGE="hermes-railway-tailscale:test"
+BASE="http://127.0.0.1:${TEST_PORT}"
+FAKE_TS_HOST="hermes.tail0000.ts.net"
+
+PASS=0
+pass() { PASS=$((PASS + 1)); printf '  \033[32mok\033[0m   %s\n' "$*"; }
+fail() {
+    printf '  \033[31mFAIL\033[0m %s\n' "$*" >&2
+    if docker inspect "$NAME" >/dev/null 2>&1; then
+        echo "---- last hermes logs ----" >&2
+        docker logs --tail 60 "$NAME" 2>&1 | sed 's/^/  | /' >&2
+    fi
+    exit 1
+}
+step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+
+cleanup() {
+    local rc=$?
+    if [ "${KEEP:-0}" = 1 ]; then
+        echo "KEEP=1: leaving $NAME ${TS_NAME} $VOL $TS_VOL $NET in place"
+        exit "$rc"
+    fi
+    if docker inspect "$TS_NAME" >/dev/null 2>&1; then
+        # Remove the node from the tailnet (ephemeral keys also expire on their own).
+        docker exec "$TS_NAME" tailscale logout >/dev/null 2>&1 || true
+        docker rm -f "$TS_NAME" >/dev/null 2>&1 || true
+    fi
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker volume rm "$VOL" "$TS_VOL" >/dev/null 2>&1 || true
+    docker network rm "$NET" >/dev/null 2>&1 || true
+    exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+need() { command -v "$1" >/dev/null 2>&1 || { echo "missing dependency: $1" >&2; exit 2; }; }
+need docker
+need curl
+need jq
+need openssl
+
+# http_code METHOD PATH [curl args...] -> prints the status code ("000" on error)
+http_code() {
+    local path="$1"; shift
+    curl -s -o /dev/null -m 10 -w '%{http_code}' "$@" "${BASE}${path}" || true
+}
+
+# ws_code PATH [curl args...] -> status code of a WebSocket upgrade (101 = upgraded)
+ws_code() {
+    local path="$1"; shift
+    curl -s -o /dev/null -m 3 -w '%{http_code}' \
+        -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+        -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+        "$@" "${BASE}${path}" || true
+}
+
+# --------------------------------------------------------------------------
+step "Build hermes image"
+docker build -q -t "$IMAGE" "$ROOT/hermes" >/dev/null || fail "docker build hermes"
+pass "built $IMAGE"
+
+USERNAME="admin"
+PASSWORD="$(openssl rand -hex 16)"
+SECRET="$(openssl rand -base64 32)"
+TOKEN="$(openssl rand -hex 32)"
+
+docker network create "$NET" >/dev/null
+docker volume create "$VOL" >/dev/null
+
+step "Boot hermes (no Tailscale) on ${BASE}"
+docker run -d --name "$NAME" \
+    --network "$NET" --network-alias hermes \
+    -p "127.0.0.1:${TEST_PORT}:9120" \
+    -v "$VOL:/opt/data" \
+    -e HERMES_DASHBOARD_BASIC_AUTH_USERNAME="$USERNAME" \
+    -e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$PASSWORD" \
+    -e HERMES_DASHBOARD_BASIC_AUTH_SECRET="$SECRET" \
+    -e HERMES_DASHBOARD_SESSION_TOKEN="$TOKEN" \
+    "$IMAGE" >/dev/null || fail "docker run hermes"
+pass "container $NAME started"
+
+printf '  ..   waiting for /api/status (up to %ss)' "$BOOT_TIMEOUT"
+status=""
+deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
+while :; do
+    if ! docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null | grep -q true; then
+        echo; fail "container exited during boot"
+    fi
+    status="$(curl -s -m 5 "${BASE}/api/status" || true)"
+    if printf '%s' "$status" | jq -e '.gateway_running == true and .overall == "ok"' >/dev/null 2>&1; then
+        echo; break
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo; fail "/api/status not healthy after ${BOOT_TIMEOUT}s (last: ${status:-<no response>})"
+    fi
+    printf '.'; sleep 3
+done
+pass "/api/status healthy: version $(printf '%s' "$status" | jq -r .version), gateway $(printf '%s' "$status" | jq -r .gateway_state)"
+
+# --------------------------------------------------------------------------
+step "Boot path and config"
+logs="$(docker logs "$NAME" 2>&1)"
+printf '%s' "$logs" | grep -q 's6-rc: info: service legacy-services successfully started' \
+    && pass "s6-overlay supervision tree started (entrypoint is PID 1)" \
+    || fail "s6 supervision tree did not start"
+printf '%s' "$logs" | grep -q '\[railway-init\] webapp: host=:: port=9120' \
+    && pass "railway-init configured the Webapp" \
+    || fail "railway-init log line missing"
+printf '%s' "$logs" | grep -q 'not PID 1' && fail "entrypoint fell back to the non-PID-1 path"
+
+host="$(docker exec "$NAME" hermes config get webapp.host 2>/dev/null | tail -1 | tr -d "'\" ")"
+[ "$host" = "::" ] && pass "config.yaml webapp.host = ::" || fail "webapp.host is '$host'"
+
+owner="$(docker exec "$NAME" stat -c '%U' /opt/data/config.yaml)"
+[ "$owner" = "hermes" ] && pass "config.yaml owned by hermes" || fail "config.yaml owned by $owner"
+
+# --------------------------------------------------------------------------
+step "Sign-in gate"
+printf '%s' "$status" | jq -e '.auth_required == true' >/dev/null \
+    && pass "auth_required = true" || fail "auth_required is not true"
+printf '%s' "$status" | jq -e '(.auth_providers | index("basic")) and (.auth_providers | index("session-token"))' >/dev/null \
+    && pass "auth_providers include basic + session-token: $(printf '%s' "$status" | jq -c .auth_providers)" \
+    || fail "unexpected auth_providers: $(printf '%s' "$status" | jq -c .auth_providers)"
+
+# --------------------------------------------------------------------------
+step "Webapp"
+code="$(http_code / -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 302 ] && pass "GET / -> 302 (redirect to sign-in)" || fail "GET / -> $code (want 302)"
+code="$(http_code /login -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 200 ] && pass "GET /login -> 200" || fail "GET /login -> $code"
+code="$(http_code /api/status -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 200 ] && pass "ts.net Host header accepted" || fail "ts.net Host header -> $code"
+code="$(http_code /api/status -H "Host: healthcheck.railway.app")"
+[ "$code" = 200 ] && pass "Railway healthcheck Host accepted" || fail "healthcheck Host -> $code"
+
+# --------------------------------------------------------------------------
+step "Credentials"
+code="$(http_code /api/auth/me -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 401 ] && pass "no credential -> 401" || fail "no credential -> $code (want 401)"
+code="$(http_code /api/auth/me -H "Host: ${FAKE_TS_HOST}" -H "X-Hermes-Session-Token: ${TOKEN}")"
+[ "$code" = 200 ] && pass "X-Hermes-Session-Token -> 200" || fail "X-Hermes-Session-Token -> $code"
+code="$(http_code /api/auth/me -H "Host: ${FAKE_TS_HOST}" -H "Authorization: Bearer ${TOKEN}")"
+[ "$code" = 200 ] && pass "Authorization: Bearer -> 200" || fail "Bearer -> $code"
+code="$(http_code /api/auth/me -H "Host: ${FAKE_TS_HOST}" -H "X-Hermes-Session-Token: wrong-$TOKEN")"
+[ "$code" = 401 ] && pass "wrong token -> 401" || fail "wrong token -> $code (want 401)"
+
+body="$(jq -nc --arg u "$USERNAME" '{provider:"basic",username:$u,password:"wrong",next:"/"}')"
+code="$(http_code /auth/password-login -X POST -H "Host: ${FAKE_TS_HOST}" -H 'Content-Type: application/json' -d "$body")"
+[ "$code" = 401 ] && pass "wrong password -> 401" || fail "wrong password -> $code (want 401)"
+
+# --------------------------------------------------------------------------
+step "Browser sign-in (username/password, cookie session)"
+JAR="$(mktemp)"
+login_body="$(jq -nc --arg u "$USERNAME" --arg p "$PASSWORD" '{provider:"basic",username:$u,password:$p,next:"/"}')"
+code="$(http_code /auth/password-login -c "$JAR" -b "$JAR" -X POST -H "Host: ${FAKE_TS_HOST}" -H 'Content-Type: application/json' -d "$login_body")"
+[ "$code" = 200 ] && pass "POST /auth/password-login -> 200" || fail "password sign-in -> $code"
+code="$(http_code / -b "$JAR" -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 200 ] && pass "GET / with session cookie -> 200 (Webapp loads)" || fail "GET / with cookie -> $code (want 200)"
+code="$(http_code /api/auth/me -b "$JAR" -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 200 ] && pass "GET /api/auth/me with session cookie -> 200" || fail "/api/auth/me with cookie -> $code"
+rm -f "$JAR"
+
+# --------------------------------------------------------------------------
+step "Desktop sign-in (native PKCE flow with username/password)"
+JAR="$(mktemp)"
+verifier="$(openssl rand -hex 32)"
+challenge="$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+loopback="http://127.0.0.1:53682/callback"
+code="$(http_code "/auth/native/authorize?provider=basic&code_challenge=${challenge}&code_challenge_method=S256&redirect_uri=${loopback}&state=st1" \
+    -c "$JAR" -b "$JAR" -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 302 ] && pass "GET /auth/native/authorize -> 302 to /login" || fail "native authorize -> $code (want 302)"
+next="$(curl -s -m 10 -c "$JAR" -b "$JAR" -H "Host: ${FAKE_TS_HOST}" -H 'Content-Type: application/json' \
+    -d "$login_body" "${BASE}/auth/password-login" | jq -r '.next // empty')"
+case "$next" in
+    "${loopback}?code="*"&state=st1") pass "sign-in hands a one-time code back to Desktop's loopback URL" ;;
+    *) fail "native sign-in did not return a loopback code (next='$next')" ;;
+esac
+auth_code="$(printf '%s' "$next" | sed 's/.*[?&]code=\([^&]*\).*/\1/')"
+tokens="$(curl -s -m 10 -H "Host: ${FAKE_TS_HOST}" -H 'Content-Type: application/json' \
+    -d "$(jq -nc --arg c "$auth_code" --arg v "$verifier" '{code:$c,code_verifier:$v}')" "${BASE}/auth/native/token")"
+access="$(printf '%s' "$tokens" | jq -r '.access_token // empty')"
+[ -n "$access" ] && pass "POST /auth/native/token -> access + refresh tokens" || fail "native token exchange failed: $tokens"
+code="$(http_code /api/auth/me -H "Host: ${FAKE_TS_HOST}" -H "Authorization: Bearer ${access}")"
+[ "$code" = 200 ] && pass "Desktop bearer token -> /api/auth/me 200" || fail "Desktop bearer -> $code"
+code="$(ws_code "/api/ws?token=${access}" -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 101 ] && pass "Desktop bearer token -> /api/ws 101" || fail "Desktop bearer /api/ws -> $code (want 101)"
+rm -f "$JAR"
+
+# --------------------------------------------------------------------------
+step "Desktop WebSocket endpoints"
+code="$(ws_code /api/ws -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 403 ] && pass "/api/ws without credential -> 403" || fail "/api/ws without credential -> $code (want 403)"
+code="$(ws_code "/api/ws?token=${TOKEN}" -H "Host: ${FAKE_TS_HOST}" -H "Origin: https://${FAKE_TS_HOST}")"
+[ "$code" = 101 ] && pass "/api/ws with session token -> 101 Switching Protocols" || fail "/api/ws with token -> $code (want 101)"
+code="$(ws_code /api/pty -H "Host: ${FAKE_TS_HOST}")"
+[ "$code" = 403 ] && pass "/api/pty without credential -> 403" || fail "/api/pty without credential -> $code (want 403)"
+
+# --------------------------------------------------------------------------
+step "Cron scheduler"
+printf '%s' "$logs" | grep -q 'cron scheduler' \
+    && pass "gateway started with the cron scheduler" || fail "cron scheduler banner missing"
+
+# --------------------------------------------------------------------------
+if [ -z "${TS_AUTHKEY:-}" ]; then
+    step "Tailscale (skipped: TS_AUTHKEY not set)"
+    docker build -q -t "$TS_IMAGE" "$ROOT/tailscale" >/dev/null || fail "docker build tailscale"
+    pass "built $TS_IMAGE"
+    out="$(docker run --rm -e HERMES_PRIVATE_HOST=hermes "$TS_IMAGE" 2>&1 || true)"
+    printf '%s' "$out" | grep -q 'no node state' \
+        && pass "refuses to start without TS_AUTHKEY or node state" \
+        || fail "tailscale entrypoint did not refuse a missing key: $out"
+else
+    step "Tailscale (real tailnet)"
+    TS_HOSTNAME="${TS_HOSTNAME:-hermes-test-${RUN_ID}}"
+    docker build -q -t "$TS_IMAGE" "$ROOT/tailscale" >/dev/null || fail "docker build tailscale"
+    pass "built $TS_IMAGE"
+    docker volume create "$TS_VOL" >/dev/null
+    docker run -d --name "$TS_NAME" --network "$NET" \
+        -v "$TS_VOL:/var/lib/tailscale" \
+        -e TS_AUTHKEY -e TS_HOSTNAME="$TS_HOSTNAME" \
+        -e HERMES_PRIVATE_HOST=hermes -e HERMES_PORT=9120 \
+        "$TS_IMAGE" >/dev/null || fail "docker run tailscale"
+    pass "container $TS_NAME started"
+
+    fqdn=""
+    for _ in $(seq 1 60); do
+        st="$(docker exec "$TS_NAME" tailscale status --json 2>/dev/null || true)"
+        if printf '%s' "$st" | jq -e '.BackendState == "Running"' >/dev/null 2>&1; then
+            fqdn="$(printf '%s' "$st" | jq -r '.Self.DNSName' | sed 's/\.$//')"
+            break
+        fi
+        sleep 2
+    done
+    [ -n "$fqdn" ] && pass "node Running as $fqdn" || { docker logs --tail 40 "$TS_NAME" >&2; fail "tailscale node not Running after 120s"; }
+
+    serve=""
+    for _ in $(seq 1 30); do
+        serve="$(docker exec "$TS_NAME" tailscale serve status --json 2>/dev/null || true)"
+        printf '%s' "$serve" | jq -e --arg h "${fqdn}:443" '.Web[$h].Handlers["/"].Proxy == "http://hermes:9120"' >/dev/null 2>&1 && break
+        serve=""; sleep 2
+    done
+    [ -n "$serve" ] && pass "tailscale serve: https://${fqdn} -> http://hermes:9120" || fail "tailscale serve config not applied"
+
+    code="$(docker exec "$TS_NAME" wget -q -S -O /dev/null "http://hermes:9120/api/status" 2>&1 | awk '/HTTP\//{print $2; exit}')"
+    [ "$code" = 200 ] && pass "tailscale container reaches hermes over the private network" || fail "tailscale -> hermes: $code"
+
+    perms="$(docker exec "$TS_NAME" stat -c '%a %U' /var/lib/tailscale)"
+    [ "$perms" = "700 root" ] && pass "state dir is 0700 root" || fail "state dir perms: $perms"
+
+    code="$(curl -s -o /dev/null -m 60 -w '%{http_code}' "https://${fqdn}/api/status" || true)"
+    if [ "$code" = 200 ]; then
+        pass "https://${fqdn}/api/status -> 200 over the tailnet (valid ts.net cert)"
+    else
+        echo "  note this machine could not reach https://${fqdn} (HTTP $code)."
+        echo "       That is expected if it is not on the same tailnet, or HTTPS certificates are disabled."
+    fi
+fi
+
+printf '\n\033[32mAll %d checks passed.\033[0m\n' "$PASS"

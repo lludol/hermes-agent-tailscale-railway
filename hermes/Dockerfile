@@ -1,0 +1,38 @@
+# Hermes Agent (Nous Research) for Railway, reached privately through the
+# sibling "tailscale" service. Minimal layer on top of the official image:
+# the ENTRYPOINT (entrypoint-dispatch.sh -> s6-overlay /init) and the s6
+# supervision tree are kept as-is.
+#
+# Bump both values together. The digest is the multi-arch index digest of the
+# tag on Docker Hub (amd64 + arm64).
+ARG HERMES_VERSION=v1.0.0
+ARG HERMES_DIGEST=sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8
+
+FROM nousresearch/hermes-agent:${HERMES_VERSION}@${HERMES_DIGEST}
+
+ARG HERMES_VERSION
+LABEL org.opencontainers.image.title="hermes-agent-tailscale-railway (hermes)" \
+      org.opencontainers.image.description="Hermes Agent gateway + Webapp for Railway, private over Tailscale" \
+      org.opencontainers.image.licenses="MIT" \
+      io.hermes.upstream-version="${HERMES_VERSION}"
+
+# Writes the webapp section (enabled, host "::", port) into /opt/data/config.yaml.
+# The gateway Webapp has no environment-variable overrides, so this must run
+# on every boot before the gateway starts:
+#   - as a cont-init step (s6 path, entrypoint is PID 1): it sorts after the
+#     image's 01-hermes-setup (bootstrap + config migrations) and 015-supervise-perms,
+#     and before 02-reconcile-profiles (which may start the gateway);
+#   - from the CMD wrapper (fallback path when the runtime owns PID 1 and
+#     cont-init.d never runs).
+COPY railway-webapp-init.sh start.sh /opt/railway/
+COPY cont-init.sh /etc/cont-init.d/016-railway-webapp
+RUN chmod 0755 /opt/railway/railway-webapp-init.sh /opt/railway/start.sh \
+        /etc/cont-init.d/016-railway-webapp
+
+# Webapp port (Desktop API: /api/status, /api/ws, /api/pty). Private network only.
+EXPOSE 9120
+
+# main-wrapper.sh sees an executable, drops to the hermes user (UID 10000) and
+# runs it. start.sh then execs `hermes gateway run` (s6-supervised gateway with
+# the cron scheduler and the Webapp listener).
+CMD ["/opt/railway/start.sh"]
