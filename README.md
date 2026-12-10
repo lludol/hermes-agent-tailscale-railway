@@ -1,6 +1,8 @@
 # Deploy and Host Hermes Agent (Private via Tailscale) on Railway
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/hermes-agent-private-via-tailscale)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/hermes-agent-private-via-tailscale?referralCode=QV1IIe&utm_medium=integration&utm_source=template&utm_campaign=generic)
+
+Template: [railway.com/deploy/hermes-agent-private-via-tailscale](https://railway.com/deploy/hermes-agent-private-via-tailscale?referralCode=QV1IIe&utm_medium=integration&utm_source=template&utm_campaign=generic)
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) is the open-source, self-improving AI agent from Nous Research, with persistent memory, skills, a terminal, web search and scheduled (cron) jobs. This template runs your own Hermes on Railway, reachable **only from your Tailscale tailnet**, from **Hermes Desktop** or a browser. No public URL, nothing to configure.
 
@@ -163,4 +165,4 @@ The **hermes** volume is backed up **daily**. Check **hermes → Backups** shows
 
 ## License
 
-[MIT](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/LICENSE). Hermes Agent and Tailscale belong to their respective owners. Not affiliated with Nous Research or Tailscale.
+[MIT](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/LICENSE). Hermes Agent and Tailscale, and their logos in `assets/services/`, belong to their respective owners. Not affiliated with Nous Research or Tailscale.
