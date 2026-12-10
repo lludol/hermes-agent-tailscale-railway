@@ -15,7 +15,7 @@ Neither service has a public domain. Sign-in stays on (username/password or sess
 
 - A personal, always-on AI agent that you drive from Hermes Desktop on any of your machines
 - Scheduled jobs (cron) that keep running while your laptop is closed
-- A remote coding and research workspace with a terminal, files and a browser, in the cloud
+- A remote coding and research workspace with a terminal and files, in the cloud
 - A private agent for a small trusted team that shares one tailnet, with no public attack surface
 
 ## Dependencies for Hermes Agent (Private via Tailscale) Hosting
@@ -110,6 +110,12 @@ The first HTTPS request can take up to a minute while Tailscale issues the certi
 
 **Recommended (one click):** in the [Tailscale admin console → Machines](https://login.tailscale.com/admin/machines), open the `hermes` machine's menu and choose **Disable key expiry**. Otherwise Tailscale asks you to sign the machine in again after 180 days. If that happens, restart the tailscale service and open the new link in its logs.
 
+### Known limitation: browser automation
+
+**Hermes' built-in browser doesn't work on Railway for now.** Railway doesn't allow the security sandbox that Chromium needs, and this template won't run Chromium without it, so the browser tool fails to start. Web search and page reading still work, because they don't use a local browser.
+
+If you need browsing, use a hosted browser: add a [Browser Use](https://browser-use.com) or [Browserbase](https://www.browserbase.com) API key in Hermes, or use the browser included with a [Nous Portal](https://portal.nousresearch.com) subscription.
+
 ---
 
 ## Railway variables
@@ -150,7 +156,7 @@ On the Hobby plan ($5/month, which includes $5 of usage), billed per minute:
 
 | Item | Typical usage | Approximate monthly cost |
 |---|---|---|
-| hermes memory | 0.4–1 GB (more while browser tools run) | $4–10 |
+| hermes memory | 0.4–1 GB (more during heavy tasks) | $4–10 |
 | hermes CPU | ~0.02–0.05 vCPU average | $0.40–1 |
 | tailscale | ~50 MB RAM, ~0.01 vCPU | ~$0.70 |
 | volumes + daily backups | 1–5 GB + 0.1 GB, plus backups, at $0.15/GB | $0.30–1.50 |
@@ -203,6 +209,9 @@ Copy the values again from the **hermes** service's Variables tab. The username 
 
 **Signed out after every restart**
 `HERMES_DASHBOARD_BASIC_AUTH_SECRET` must stay set. The template generates it.
+
+**The browser tool fails to start (Chromium exits with code -6)**
+Expected on Railway for now: see [Known limitation: browser automation](#known-limitation-browser-automation).
 
 **Deploy fails with an image-size error**
 The Hermes image is about 4.7 GB. Use the Hobby plan or higher.
