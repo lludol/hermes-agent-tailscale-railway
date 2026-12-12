@@ -5,8 +5,8 @@
 #
 # Bump both values together. The digest is the multi-arch index digest of the
 # tag on Docker Hub (amd64 + arm64).
-ARG HERMES_VERSION=v1.0.2
-ARG HERMES_DIGEST=sha256:08cb9e4a747055943ab6e7d9c3940c1a622cd032e7bf2f0c63cf9afcb080158a
+ARG HERMES_VERSION=v1.0.3
+ARG HERMES_DIGEST=sha256:a573bcc2879965f535d2f4be4dae7165df041f162872afde5ad5d87064682761
 
 FROM nousresearch/hermes-agent:${HERMES_VERSION}@${HERMES_DIGEST}
 
