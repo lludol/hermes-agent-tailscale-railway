@@ -8,8 +8,8 @@
 # Bump both values together. The digest is the multi-arch index digest of the
 # tag on Docker Hub. Note: Tailscale's Docker `stable` tag can lag behind the
 # latest stable GitHub release; pin the release tag explicitly.
-ARG TS_VERSION=v1.106.4
-ARG TS_DIGEST=sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c
+ARG TS_VERSION=v1.106.5
+ARG TS_DIGEST=sha256:9119cc18a8d35d208f30dab95072c4311516c05f2419bc58b6f380008d10b387
 
 FROM tailscale/tailscale:${TS_VERSION}@${TS_DIGEST}
 
