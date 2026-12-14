@@ -9,6 +9,7 @@
 .railway/*
 !.railway/railway.ts
 !.railway/template.json
+!.railway/overview.md
 
 # Node (Railway IaC SDK)
 node_modules/
