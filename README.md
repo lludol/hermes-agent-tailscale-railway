@@ -31,7 +31,7 @@ Neither service has a public domain. Sign-in stays on, and the only way in is yo
 
 ### Deployment Dependencies
 
-- A [Tailscale](https://tailscale.com) account. The free plan is enough; no auth key or admin settings needed.
+- A [Tailscale](https://tailscale.com) account. The free plan is enough and no auth key is needed. The one admin setting is **HTTPS certificates**, enabled once per tailnet (step 3 of the setup).
 - Hermes docs: [remote backends](https://hermesagent.com/docs/user-guide/desktop#connecting-to-a-remote-backend) and [Webapp sign-in](https://hermesagent.com/docs/user-guide/features/webapp-auth)
 - A Railway **Hobby plan or higher**: the Hermes image (~4.7 GB) exceeds the Free and Trial 4 GB limit.
 
@@ -53,7 +53,7 @@ By deploying Hermes Agent (Private via Tailscale) on Railway, you are one step c
 
 ---
 
-## Setup in 3 steps
+## Setup in 4 steps
 
 **1. Deploy.** Click **Deploy**; there are no variables to fill in. The first build takes 3–5 minutes.
 
@@ -64,19 +64,26 @@ By deploying Hermes Agent (Private via Tailscale) on Railway, you are one step c
 [hermes-ts]     https://login.tailscale.com/a/...
 ```
 
-Sign in to Tailscale. If this is the first HTTPS service on your tailnet, a second box shows an **Enable HTTPS** link: click **Enable** (once per tailnet). The logs then print your URL:
+Sign in to Tailscale. The link stays valid for 30 minutes. If it expires, **Redeploy** the tailscale service for a new one.
+
+**3. Enable HTTPS** (once per tailnet). Open the [DNS page](https://login.tailscale.com/admin/dns) of the Tailscale admin console, check that **MagicDNS** is on, then under **HTTPS Certificates** click **Enable HTTPS**. The logs may also print a link that does the same. Without this, Hermes is not reachable.
+
+**Your Hermes URL** is `https://hermes.<tailnet>.ts.net`. Get it from either place:
+
+- **Tailscale**: on the [Machines page](https://login.tailscale.com/admin/machines), open the `hermes` machine, copy its full domain name (`hermes.<tailnet>.ts.net`) and put `https://` in front.
+- **Railway logs**: copy it from the tailscale service's logs:
 
 ```
 [hermes-ts]  Hermes is ready on your tailnet:
 [hermes-ts]      https://hermes.<tailnet>.ts.net
 ```
 
-The link stays valid for 30 minutes. If it expires, **Redeploy** the tailscale service for a new one.
+If that message doesn't appear after enabling HTTPS, **Restart** the tailscale service.
 
-**3. Connect** from a device on your tailnet:
+**4. Connect** from a device on your tailnet:
 
-- **Hermes Desktop**: **Settings → Machines → Add connection → Remote machine**. Gateway URL `https://hermes.<tailnet>.ts.net`, then either **Session token** (paste `HERMES_DASHBOARD_SESSION_TOKEN`) or **Sign in** (`admin` and `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`). Both values are in the **hermes** service's Variables tab. Click **Test**, then **Save**.
-- **Browser**: open `https://hermes.<tailnet>.ts.net` and sign in with the same username and password.
+- **Hermes Desktop**: **Settings → Machines → Add connection → Remote machine**. Gateway URL: your Hermes URL, then either **Session token** (paste `HERMES_DASHBOARD_SESSION_TOKEN`) or **Sign in** (`admin` and `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`). Both values are in the **hermes** service's Variables tab. Click **Test**, then **Save**.
+- **Browser**: open your Hermes URL (with `https://`, plain `http://` is refused) and sign in with the same username and password.
 
 The first request can take up to a minute while the certificate is issued.
 
@@ -149,7 +156,13 @@ The **hermes** volume is backed up **daily**. Check **hermes → Backups** shows
 
 **Can't find the login link:** tailscale service → **Deployments** → latest → **View logs**, look for `ACTION NEEDED`. If the deployment failed (30-minute limit), **Redeploy**.
 
-**Desktop "Test" fails / URL doesn't load:** your device must be on the same tailnet (`tailscale status` lists `hermes`), and the tailscale logs must show `Hermes is ready on your tailnet`. An **Enable HTTPS** box means that link still needs opening.
+**Desktop "Test" fails / URL doesn't load:** your device must be on the same tailnet (`tailscale status` lists `hermes`), and the tailscale logs must show `Hermes is ready on your tailnet`. An **Enable HTTPS** box means HTTPS is still off: see step 3 of the setup.
+
+**`could not connect to local backend server at 127.0.0.1:443: connection refused`** (tailscale logs): your device reaches the machine, but HTTPS is not being served yet. Enable HTTPS (step 3), then **Restart** the tailscale service.
+
+**Same message with `127.0.0.1:80`:** something opened `http://`. Use `https://`.
+
+**`[RATELIMIT]`** (tailscale logs): Tailscale is only muting repeated log lines. It is not a limit on your account or certificate; look at the message it repeats.
 
 **`502 Bad Gateway`:** Hermes is still starting. Wait for the **hermes** service to turn green.
 
