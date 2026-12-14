@@ -53,7 +53,7 @@ By deploying Hermes Agent (Private via Tailscale) on Railway, you are one step c
 
 ---
 
-## Setup in 4 steps
+## Setup in 5 steps
 
 **1. Deploy.** Click **Deploy**; there are no variables to fill in. The first build takes 3–5 minutes.
 
@@ -89,7 +89,7 @@ The first request can take up to a minute while the certificate is issued.
 
 **Then pick your model** in Desktop's settings, or just ask Hermes to set itself up. Everything else (timezone, platforms, skills) is configured from Hermes too and stored on the volume.
 
-**Recommended:** in the [Tailscale admin console](https://login.tailscale.com/admin/machines), choose **Disable key expiry** on the `hermes` machine. Otherwise Tailscale asks you to sign it in again after 180 days.
+**5. Disable key expiry** (recommended). On the [Machines page](https://login.tailscale.com/admin/machines), open the `hermes` machine's menu and choose **Disable key expiry**. Otherwise Tailscale asks you to sign it in again after 180 days.
 
 ### Known limitation: browser automation
 
