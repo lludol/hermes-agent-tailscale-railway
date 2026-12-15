@@ -25,7 +25,8 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck scripts/test-local.sh scripts/upstream-upgrade.sh
-          shellcheck -s sh hermes/railway-webapp-init.sh hermes/start.sh tailscale/entrypoint.sh
+          shellcheck -s sh hermes/railway-webapp-init.sh hermes/tailnet-init.sh hermes/start.sh tailscale/entrypoint.sh
+          python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' hermes/tailnet.py
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

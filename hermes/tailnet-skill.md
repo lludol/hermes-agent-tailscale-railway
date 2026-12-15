@@ -1,0 +1,27 @@
+---
+name: tailnet-access
+description: Reach machines on the user's Tailscale tailnet (HTTP, SSH, TCP).
+version: 1.0.0
+author: hermes-agent-tailscale-railway
+license: MIT
+platforms: [linux]
+---
+
+# Reaching the user's tailnet
+
+Machines on the user's Tailscale tailnet are not directly reachable from this
+container. Use the `tailnet` command in the terminal:
+
+- HTTP: `tailnet curl http://device.tailnet-name.ts.net:8080/`
+- SSH and files: `tailnet ssh user@device.tailnet-name.ts.net`, `tailnet scp ...`
+  (plain `ssh` also works for `*.ts.net` names and 100.x IPs)
+- Other programs that honor proxy variables: `tailnet env <command> ...`
+- Check the connection: `tailnet status`
+
+Rules:
+
+- Use full `*.ts.net` names or 100.x IPs. Short names are not supported.
+- ICMP ping does not work. Check a machine with a TCP or HTTP request instead.
+- If a machine can't be reached, the user's Tailscale access rules may not
+  allow it, or nothing listens on that port. Tell the user; do not scan.
+- Ask the user for device names and ports rather than guessing.

@@ -15,6 +15,8 @@
 #   HERMES_PRIVATE_HOST Hermes private hostname (Railway reference
 #                       ${{hermes.RAILWAY_PRIVATE_DOMAIN}}; default: hermes.railway.internal)
 #   HERMES_PORT         Hermes Webapp port (default: 9120)
+#   TAILNET_ACCESS      on: let Hermes reach your other tailnet machines through a
+#                       SOCKS5 (1055) and HTTP (1080) proxy (default: off)
 #   TS_AUTHKEY          unattended login instead of the login link
 #   TS_SERVE_ARGS       listener flags for `tailscale serve` (default: --https=443).
 #                       The CI end-to-end test uses --http=80 with a local
@@ -35,6 +37,7 @@ banner() {
 : "${HERMES_PRIVATE_HOST:=hermes.railway.internal}"
 : "${HERMES_PORT:=9120}"
 : "${TS_SERVE_ARGS:=--https=443}"
+: "${TAILNET_ACCESS:=off}"
 export TS_STATE_DIR TS_SOCKET TS_HOSTNAME
 
 # ---- state directory: root-only --------------------------------------------
@@ -50,6 +53,44 @@ case "$HERMES_PORT" in
     ''|*[!0-9]*) die "HERMES_PORT='$HERMES_PORT' is not a number." ;;
 esac
 target="http://${HERMES_PRIVATE_HOST}:${HERMES_PORT}"
+
+# ---- outbound tailnet access (opt-in) --------------------------------------
+# The proxies have no authentication, so they listen on this container's
+# private-network address only. NOT on [::]: in userspace mode tailscaled
+# forwards incoming tailnet connections to loopback, so a wildcard listener
+# would also be an open proxy for every tailnet device allowed to reach this
+# node. IPv6 is preferred (Railway's private network always has it).
+case "$TAILNET_ACCESS" in
+    off) ;;
+    on)
+        # The address comes from this container's own interfaces, never from DNS:
+        # during a deploy RAILWAY_PRIVATE_DOMAIN can still resolve to another
+        # deployment's address, and tailscaled exits if it can't bind it.
+        # A unique local IPv6 address (fc00::/7, Railway's private network) wins;
+        # IPv4 is the fallback for networks without one.
+        listen=""
+        tries=0
+        while [ -z "$listen" ]; do
+            addrs="$(ip -o addr show scope global 2>/dev/null | grep -v -e tentative -e dadfailed || true)"
+            v6="$(printf '%s\n' "$addrs" | awk '$3 == "inet6" && $4 ~ /^f[cd]/ {sub("/.*", "", $4); print $4; exit}')"
+            v4="$(printf '%s\n' "$addrs" | awk '$3 == "inet" {sub("/.*", "", $4); print $4; exit}')"
+            if [ -n "$v6" ]; then
+                listen="[$v6]"
+            elif [ -n "$v4" ] && [ "$tries" -ge 5 ]; then
+                listen="$v4"
+            else
+                tries=$((tries + 1))
+                [ "$tries" -lt 30 ] || die "TAILNET_ACCESS=on, but no private network address was found. Redeploy, or set TAILNET_ACCESS=off."
+                sleep 2
+            fi
+        done
+        printf '%s\n' "$addrs" | awk '{sub("/.*", "", $4); print "[hermes-ts] interface " $2 ": " $4}' >&2
+        export TS_SOCKS5_SERVER="$listen:1055"
+        export TS_OUTBOUND_HTTP_PROXY_LISTEN="$listen:1080"
+        log "outbound tailnet access: on (proxy on $listen, private network only)"
+        ;;
+    *) die "TAILNET_ACCESS='$TAILNET_ACCESS' must be 'on' or 'off'." ;;
+esac
 
 # ---- login link, serve, ready banner (runs beside containerboot) ------------
 ts() { tailscale --socket="$TS_SOCKET" "$@"; }
@@ -91,12 +132,18 @@ json_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n1; }
 
     fqdn="$(ts status --json --peers=false 2>/dev/null | json_field DNSName)"
     fqdn="${fqdn%.}"
-    banner "Hermes is ready on your tailnet:" \
+    set -- "Hermes is ready on your tailnet:" \
            "" \
            "    https://${fqdn:-$TS_HOSTNAME.<tailnet>.ts.net}" \
            "" \
            "Hermes Desktop: Settings > Machines > Add connection > Remote machine." \
            "Sign-in values are in the hermes service's Railway variables."
+    if [ "$TAILNET_ACCESS" = on ]; then
+        set -- "$@" "" \
+               "Outbound tailnet access is ENABLED: your Tailscale access rules decide" \
+               "what Hermes can reach. The default rules allow every device."
+    fi
+    banner "$@"
 ) &
 
 # Show the login link ONCE, in the banner above: drop the copies that

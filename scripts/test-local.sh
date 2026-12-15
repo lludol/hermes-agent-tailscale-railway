@@ -13,6 +13,11 @@
 # 4. Boots the tailscale service and checks the zero-config first boot: a
 #    Tailscale login link in the logs, /healthz 503 until sign-in, root-only state.
 #
+# 5. Outbound tailnet access (TAILNET_ACCESS) against a second Headscale with
+#    access rules and a peer running HTTP and SSH: nothing changes when off;
+#    `tailnet` works when on; public traffic skips the proxy; denied rules fail
+#    with a readable error.
+#
 # Optional real-tailnet test: TS_INTERACTIVE=1 prints the login link and waits
 # for you to open it (or export TS_AUTHKEY for an unattended run). It then checks
 # that `tailscale serve` comes up and, if this machine is on the same tailnet,
@@ -47,6 +52,12 @@ HS_NAME="hermes-hs-test-${RUN_ID}"
 E2E_NODE="hermes-e2e-node-${RUN_ID}"
 E2E_CLIENT="hermes-e2e-client-${RUN_ID}"
 E2E_SOCKS_PORT="${E2E_SOCKS_PORT:-11055}"
+OUT_HS="hermes-out-hs-${RUN_ID}"
+OUT_NODE="hermes-out-node-${RUN_ID}"
+OUT_PEER="hermes-out-peer-${RUN_ID}"
+OUT_WEB="hermes-out-web-${RUN_ID}"
+OUT_HERMES="hermes-out-hermes-${RUN_ID}"
+OUT_DIR=""
 # Plain upstream Tailscale image for the e2e client, read from tailscale/Dockerfile.
 dockerfile_arg() { sed -n "s/^ARG $2=//p" "$ROOT/$1/Dockerfile" | head -n1; }
 TS_UPSTREAM_IMAGE="tailscale/tailscale:$(dockerfile_arg tailscale TS_VERSION)@$(dockerfile_arg tailscale TS_DIGEST)"
@@ -81,6 +92,8 @@ cleanup() {
         docker rm -f "$TS_NAME" >/dev/null 2>&1 || true
     fi
     docker rm -f "$NAME" "$HS_NAME" "$E2E_NODE" "$E2E_CLIENT" >/dev/null 2>&1 || true
+    docker rm -f -v "$OUT_WEB" "$OUT_HERMES" "$OUT_NODE" "$OUT_PEER" "$OUT_HS" >/dev/null 2>&1 || true
+    [ -n "$OUT_DIR" ] && rm -rf "$OUT_DIR"
     docker volume rm "$VOL" "$TS_VOL" >/dev/null 2>&1 || true
     docker network rm "$NET" >/dev/null 2>&1 || true
     exit "$rc"
@@ -360,6 +373,211 @@ code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${socks[@]}" \
 [ "$code" = 101 ] && pass "Desktop WebSocket through the tailnet -> 101" || fail "WebSocket through the tailnet -> $code (want 101)"
 code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "${socks[@]}" "${TAILNET_URL}/api/auth/me" || true)"
 [ "$code" = 401 ] && pass "no credential through the tailnet -> 401" || fail "no credential through the tailnet -> $code"
+
+# --------------------------------------------------------------------------
+step "Outbound tailnet access: setup (Headscale with access rules, one peer)"
+OUT_DIR="$(mktemp -d)"
+chmod 755 "$OUT_DIR"
+sed -e 's/base_domain: .*/base_domain: hermes-e2e.ts.net/' -e 's|path: ""|path: /etc/headscale/e2e/policy.hujson|' \
+    "$ROOT/scripts/e2e/headscale.yaml" >"$OUT_DIR/config.yaml"
+cp "$ROOT/scripts/e2e/policy.hujson" "$OUT_DIR/policy.hujson"
+chmod 644 "$OUT_DIR"/*
+docker run -d --name "$OUT_HS" --network "$NET" --network-alias headscale-out \
+    -v "$OUT_DIR:/etc/headscale/e2e:ro" "$HEADSCALE_IMAGE" serve -c /etc/headscale/e2e/config.yaml \
+    >/dev/null || fail "docker run headscale (outbound)"
+# server_url must match the alias the nodes use.
+sed -i 's|server_url: .*|server_url: http://headscale-out:8080|' "$OUT_DIR/config.yaml"
+docker restart "$OUT_HS" >/dev/null
+out_ready=0
+for _ in $(seq 1 30); do
+    docker exec "$OUT_HS" headscale -c /etc/headscale/e2e/config.yaml users create e2e >/dev/null 2>&1 && { out_ready=1; break; }
+    sleep 1
+done
+[ "$out_ready" = 1 ] && pass "Headscale with access rules up" || { docker logs --tail 20 "$OUT_HS" >&2; fail "could not start Headscale (outbound)"; }
+
+out_key() {
+    docker exec "$OUT_HS" headscale -c /etc/headscale/e2e/config.yaml preauthkeys create \
+        --user 1 --tags "tag:$1" --expiration 1h 2>/dev/null | tail -n1
+}
+# out_node TAG TAILSCALE_HOSTNAME EXTRA_UP_ARGS [docker args...]
+out_node() {
+    local tag="$1" host="$2" up="$3"; shift 3
+    docker run -d -e TS_AUTHKEY="$(out_key "$tag")" \
+        -e TS_EXTRA_ARGS="--login-server=http://headscale-out:8080 $up" \
+        -e TS_HOSTNAME="$host" "$@" >/dev/null
+}
+ts_ip() { docker exec "$1" tailscale --socket="$2" ip -4 2>/dev/null; }
+node_ready() {
+    for _ in $(seq 1 60); do
+        grep -q 'Hermes is ready on your tailnet' <<<"$(docker logs "$1" 2>&1)" && return 0
+        sleep 2
+    done
+    docker logs --tail 40 "$1" >&2
+    return 1
+}
+
+# The peer: Tailscale SSH, plus an HTTP server in the same network namespace
+# (userspace tailscaled forwards tailnet connections to 127.0.0.1).
+out_node server peer --ssh --name "$OUT_PEER" --network "$NET" -e TS_STATE_DIR=/tmp/ts "$TS_UPSTREAM_IMAGE" \
+    || fail "docker run peer"
+docker run -d --name "$OUT_WEB" --network "container:$OUT_PEER" --entrypoint /bin/sh "$IMAGE" -c \
+    'mkdir /tmp/w && cd /tmp/w && echo peer-ok >index.html && head -c 5000000 /dev/urandom >big &&
+     exec /usr/bin/python3 -m http.server 8000 --bind 127.0.0.1' >/dev/null || fail "docker run peer web server"
+peer_ip=""
+for _ in $(seq 1 30); do
+    peer_ip="$(ts_ip "$OUT_PEER" /tmp/tailscaled.sock || true)"
+    [ -n "$peer_ip" ] && break
+    sleep 2
+done
+[ -n "$peer_ip" ] && pass "peer joined the tailnet (HTTP + SSH)" || fail "peer did not join"
+PEER_NAME="peer.hermes-e2e.ts.net"
+
+# on_hermes CONTAINER CMD... : run as the hermes user, like the agent's terminal.
+on_hermes() { local c="$1"; shift; docker exec -u hermes "$c" "$@"; }
+artifacts() {
+    docker exec "$1" sh -c 'ls -d /usr/local/bin/tailnet /etc/hermes-tailnet.conf \
+        /etc/ssh/ssh_config.d/50-hermes-tailnet.conf /opt/data/skills/tailnet-access 2>/dev/null' || true
+}
+proxy_ports() { docker exec "$1" netstat -tln | grep -cE ':(1055|1080) ' || true; }
+
+# --------------------------------------------------------------------------
+step "Outbound tailnet access: off (default)"
+out_node hermes hermes-off "" --name "$OUT_NODE" --network "$NET" \
+    -e TS_SERVE_ARGS=--http=80 -e HERMES_PRIVATE_HOST=hermes "$TS_IMAGE" || fail "docker run node (off)"
+node_ready "$OUT_NODE" && pass "tailscale node ready with TAILNET_ACCESS unset" || fail "node (off) not ready"
+[ "$(proxy_ports "$OUT_NODE")" = 0 ] && pass "no proxy listens" || fail "proxy ports open while off"
+out_logs="$(docker logs "$OUT_NODE" 2>&1)"
+grep -qi 'outbound tailnet access' <<<"$out_logs" \
+    && fail "logs mention outbound access while off" || pass "banner and logs unchanged"
+[ -z "$(artifacts "$NAME")" ] && pass "hermes: no tailnet command, ssh config or skill" \
+    || fail "artifacts present while off: $(artifacts "$NAME")"
+on_hermes "$NAME" curl -s -m 8 -o /dev/null "http://${peer_ip}:8000/" \
+    && fail "hermes reached the peer directly" || pass "hermes can't reach the peer directly"
+on_hermes "$NAME" curl -s -m 8 -o /dev/null -x "socks5h://${OUT_NODE}:1055" "http://${PEER_NAME}:8000/" \
+    && fail "hermes reached the peer through the node" || pass "hermes can't reach the peer through the node"
+msg="$(on_hermes "$NAME" /usr/bin/python3 -I /opt/railway/tailnet/tailnet.py status 2>&1 || true)"
+case "$msg" in
+    *"outbound tailnet access is off"*) pass "status explains that access is off" ;;
+    *) fail "unexpected status while off: $msg" ;;
+esac
+docker rm -f "$OUT_NODE" >/dev/null
+msg="$(docker run --rm -e TAILNET_ACCESS=yes "$TS_IMAGE" 2>&1)" && fail "TAILNET_ACCESS=yes was accepted"
+case "$msg" in
+    *"TAILNET_ACCESS='yes' must be 'on' or 'off'"*) pass "any other TAILNET_ACCESS value stops startup with a clear message" ;;
+    *) fail "unexpected output for an invalid TAILNET_ACCESS: $msg" ;;
+esac
+
+# --------------------------------------------------------------------------
+step "Outbound tailnet access: on"
+out_node hermes hermes-on "" --name "$OUT_NODE" --network "$NET" -e TAILNET_ACCESS=on \
+    -e TS_SERVE_ARGS=--http=80 -e HERMES_PRIVATE_HOST=hermes "$TS_IMAGE" || fail "docker run node (on)"
+node_ready "$OUT_NODE" && pass "tailscale node ready with TAILNET_ACCESS=on" || fail "node (on) not ready"
+out_logs="$(docker logs "$OUT_NODE" 2>&1)"
+grep -q 'Outbound tailnet access is ENABLED' <<<"$out_logs" \
+    && pass "ready banner says outbound access is enabled" || fail "banner line missing"
+[ "$(proxy_ports "$OUT_NODE")" = 2 ] && pass "SOCKS5 and HTTP proxies listen" || fail "proxies not listening"
+
+# The proxies must not be reachable from the tailnet, even by an allowed device.
+node_ip="$(ts_ip "$OUT_NODE" /var/run/tailscale/tailscaled.sock)"
+# $1 = port; request on stdin, reply on stdout.
+from_peer() { docker exec -i "$OUT_PEER" timeout 8 tailscale --socket=/tmp/tailscaled.sock nc "$node_ip" "$1" 2>/dev/null || true; }
+reply="$( { printf 'GET /api/status HTTP/1.0\r\nHost: hermes-on.hermes-e2e.ts.net\r\n\r\n'; sleep 4; } | from_peer 80 )"
+case "$reply" in *"200 OK"*) pass "control: the peer is allowed to reach the node" ;; *) fail "peer cannot reach the node: $reply" ;; esac
+reply="$( { printf '\005\001\000'; sleep 4; } | from_peer 1055 | od -An -tx1 )"
+case "$reply" in *"05 00"*) fail "SOCKS proxy is reachable from the tailnet" ;; *) pass "SOCKS proxy is not reachable from the tailnet" ;; esac
+reply="$( { printf 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n'; sleep 4; } | from_peer 1080 )"
+case "$reply" in *"200"*) fail "HTTP proxy is reachable from the tailnet" ;; *) pass "HTTP proxy is not reachable from the tailnet" ;; esac
+
+docker run -d --name "$OUT_HERMES" --network "$NET" -e TAILNET_ACCESS=on -e TAILNET_PROXY_HOST="$OUT_NODE" \
+    "$IMAGE" >/dev/null || fail "docker run hermes (on)"
+installed=0
+for _ in $(seq 1 90); do
+    out_logs="$(docker logs "$OUT_HERMES" 2>&1)"
+    grep -q 'cron scheduler' <<<"$out_logs" && { installed=1; break; }
+    sleep 2
+done
+[ "$installed" = 1 ] && grep -q '\[railway-init\] outbound tailnet access: on' <<<"$out_logs" \
+    && pass "hermes installed outbound access at boot" || { docker logs --tail 40 "$OUT_HERMES" >&2; fail "hermes (on) did not boot"; }
+[ "$(artifacts "$OUT_HERMES" | wc -l)" = 4 ] && pass "tailnet command, config, ssh config and skill installed" \
+    || fail "missing artifacts: $(artifacts "$OUT_HERMES")"
+[ "$(docker exec "$OUT_HERMES" stat -c '%U %a' /usr/local/bin/tailnet)" = "root 755" ] \
+    && pass "tailnet is owned by root, executable by hermes" || fail "wrong tailnet ownership or mode"
+skills="$(on_hermes "$OUT_HERMES" hermes skills list 2>&1 || true)"
+grep -q 'tailnet-access' <<<"$skills" \
+    && pass "Hermes lists the tailnet-access skill" || fail "skill not listed by Hermes"
+
+t() { on_hermes "$OUT_HERMES" tailnet "$@"; }
+st=""
+for _ in $(seq 1 30); do
+    st="$(t curl -s -m 10 "http://${PEER_NAME}:8000/" 2>/dev/null || true)"
+    [ "$st" = peer-ok ] && break
+    sleep 2
+done
+msg="$(t status)" && pass "tailnet status: $msg" || fail "tailnet status failed"
+[ "$st" = peer-ok ] && pass "tailnet curl by *.ts.net name" || fail "tailnet curl by name: '$st'"
+[ "$(t curl -s -m 20 "http://${peer_ip}:8000/")" = peer-ok ] && pass "tailnet curl by 100.x IP" || fail "tailnet curl by IP"
+[ "$(t env curl -s -m 20 "http://${PEER_NAME}:8000/")" = peer-ok ] && pass "tailnet env: HTTP proxy variables" || fail "tailnet env (http)"
+[ "$(t env sh -c "env -u HTTP_PROXY -u http_proxy curl -s -m 20 http://${PEER_NAME}:8000/")" = peer-ok ] \
+    && pass "tailnet env: ALL_PROXY alone" || fail "tailnet env (ALL_PROXY)"
+size="$(t curl -s -m 60 "http://${PEER_NAME}:8000/big" | wc -c)"
+[ "$size" = 5000000 ] && pass "5 MB download through the proxy (MTU 1200)" || fail "download truncated: $size bytes"
+
+ssh_opts=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=20)
+[ "$(t ssh "${ssh_opts[@]}" "root@${PEER_NAME}" echo ssh-ok)" = ssh-ok ] && pass "tailnet ssh" || fail "tailnet ssh"
+[ "$(on_hermes "$OUT_HERMES" ssh "${ssh_opts[@]}" "root@${peer_ip}" echo ssh-ok)" = ssh-ok ] \
+    && pass "plain ssh to a 100.x IP uses the proxy (ssh config)" || fail "ssh config for 100.*"
+size="$(on_hermes "$OUT_HERMES" sh -c "head -c 5000000 /dev/urandom | ssh ${ssh_opts[*]} root@${PEER_NAME} 'wc -c'")"
+[ "$size" = 5000000 ] && pass "5 MB upload over ssh" || fail "upload truncated: $size bytes"
+on_hermes "$OUT_HERMES" sh -c 'echo scp-ok >/tmp/scp.txt'
+t scp "${ssh_opts[@]}" /tmp/scp.txt "root@${PEER_NAME}:/tmp/scp.txt" >/dev/null 2>&1 \
+    && [ "$(docker exec "$OUT_PEER" cat /tmp/scp.txt)" = scp-ok ] && pass "tailnet scp" || fail "tailnet scp"
+msg="$(t ssh "${ssh_opts[@]}" root@example.com true 2>&1 || true)"
+case "$msg" in *"is not a tailnet address"*) pass "tailnet ssh refuses a non-tailnet host" ;; *) fail "tailnet ssh to a public host: $msg" ;; esac
+
+# --------------------------------------------------------------------------
+step "Outbound tailnet access: public internet"
+# Recorded behavior: the proxy itself does reach public addresses. If this
+# changes, revisit the routing in hermes/tailnet.py and the README.
+code="$(on_hermes "$OUT_HERMES" curl -s -o /dev/null -m 30 -w '%{http_code}' -x "socks5h://${OUT_NODE}:1055" https://example.com/ || true)"
+[ "$code" = 200 ] && pass "observed: the SOCKS proxy also reaches the public internet (https://example.com -> 200)" \
+    || fail "behavior changed: public URL through the proxy -> $code"
+env_vars="$(on_hermes "$OUT_HERMES" env | grep -ci '_proxy=' || true)"
+[ "$env_vars" = 0 ] && pass "no global proxy variables on hermes" || fail "proxy variables set globally"
+verbose="$(on_hermes "$OUT_HERMES" curl -sv -m 30 -o /dev/null https://example.com/ 2>&1 || true)"
+grep -qiE 'proxy|socks' <<<"$verbose" \
+    && fail "plain curl used a proxy" || pass "plain curl to a public URL does not use the proxy"
+# With the proxy host broken, public traffic must still work and tailnet must not.
+docker exec "$OUT_HERMES" sh -c 'echo no-such-host.invalid >/etc/hermes-tailnet.conf'
+code="$(t curl -s -o /dev/null -m 30 -w '%{http_code}' https://example.com/ || true)"
+[ "$code" = 200 ] && pass "tailnet curl connects public URLs directly, not through the proxy" || fail "tailnet curl public -> $code"
+code="$(t env curl -s -o /dev/null -m 30 -w '%{http_code}' https://example.com/ || true)"
+[ "$code" = 200 ] && pass "tailnet env connects public URLs directly, not through the proxy" || fail "tailnet env public -> $code"
+msg="$(t status 2>&1 || true)"
+case "$msg" in *"proxy not reachable"*) pass "status explains an unreachable proxy" ;; *) fail "status with a broken proxy: $msg" ;; esac
+docker exec "$OUT_HERMES" sh -c "echo $OUT_NODE >/etc/hermes-tailnet.conf"
+
+# --------------------------------------------------------------------------
+step "Outbound tailnet access: denied by access rules"
+# Drop tag:hermes -> tag:server; the peer stays visible through the other rule.
+sed -i '/"src": \["tag:hermes"\], "dst": \["tag:server"\], "ip"/d' "$OUT_DIR/policy.hujson"
+docker kill -s HUP "$OUT_HS" >/dev/null
+denied=0
+for _ in $(seq 1 30); do
+    t curl -s -m 5 -o /dev/null "http://${PEER_NAME}:8000/" 2>/dev/null || { denied=1; break; }
+    sleep 2
+done
+[ "$denied" = 1 ] && pass "removing the rule blocks tag:hermes -> peer" || fail "peer still reachable after removing the rule"
+msg="$(t curl -sS -m 60 "http://${PEER_NAME}:8000/" 2>&1 || true)"
+case "$msg" in
+    *"tailnet: cannot reach ${PEER_NAME}:8000"*"access rules"*) pass "readable error: $(printf '%s' "$msg" | grep '^tailnet:')" ;;
+    *) fail "no readable error when denied: $msg" ;;
+esac
+
+# --------------------------------------------------------------------------
+step "Outbound tailnet access: switched off again"
+docker exec -e TAILNET_ACCESS=off "$OUT_HERMES" /opt/railway/tailnet-init.sh
+[ -z "$(artifacts "$OUT_HERMES")" ] && pass "switching off removes the command, configs and skill" \
+    || fail "artifacts left behind: $(artifacts "$OUT_HERMES")"
 
 step "Real Tailscale account (optional)"
 if [ -z "${TS_AUTHKEY:-}" ] && [ "${TS_INTERACTIVE:-0}" != 1 ]; then

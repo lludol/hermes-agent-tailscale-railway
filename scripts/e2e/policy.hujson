@@ -1,0 +1,13 @@
+// Access rules for the outbound-access end-to-end test in scripts/test-local.sh.
+// Same `grants` syntax as the README. The server -> hermes rule exists so the
+// test can show the proxy ports are closed even to a device allowed to use them.
+{
+  "tagOwners": { "tag:hermes": ["e2e@"], "tag:server": ["e2e@"] },
+  "grants": [
+    { "src": ["tag:hermes"], "dst": ["tag:server"], "ip": ["tcp:22", "tcp:8000"] },
+    { "src": ["tag:server"], "dst": ["tag:hermes"], "ip": ["tcp:80", "tcp:1055", "tcp:1080"] }
+  ],
+  "ssh": [
+    { "action": "accept", "src": ["tag:hermes"], "dst": ["tag:server"], "users": ["root"] }
+  ]
+}

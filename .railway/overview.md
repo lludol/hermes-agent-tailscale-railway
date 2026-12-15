@@ -31,6 +31,10 @@ The first request can take up to a minute while the certificate is issued. Then 
 
 **6. Disable key expiry** (recommended). On the [Machines page](https://login.tailscale.com/admin/machines), open the `hermes` machine's menu and choose **Disable key expiry**. Otherwise Tailscale asks you to sign it in again after 180 days.
 
+### Reach your other devices (optional)
+
+Off by default. Set `TAILNET_ACCESS=on` on the **tailscale** service and redeploy both services to let Hermes connect to other machines on your tailnet. Tailscale's default rules allow **every** device, so [limit them first](https://github.com/lludol/hermes-agent-tailscale-railway#reach-your-other-devices-optional).
+
 ### Troubleshooting
 
 - **`127.0.0.1:443: connection refused`** (tailscale logs): HTTPS is not being served. Do step 3, then **Restart** the tailscale service.
