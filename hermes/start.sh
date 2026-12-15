@@ -7,4 +7,8 @@
 # cont-init.d, so the config is written here instead.
 set -eu
 /opt/railway/railway-webapp-init.sh --if-needed
+# Outbound tailnet access is installed by cont-init (as root) only.
+if [ "${TAILNET_ACCESS:-off}" = on ] && [ ! -x /usr/local/bin/tailnet ]; then
+    echo "[railway-init] WARNING: TAILNET_ACCESS=on, but cont-init did not run; the tailnet command is not installed." >&2
+fi
 exec hermes gateway run "$@"

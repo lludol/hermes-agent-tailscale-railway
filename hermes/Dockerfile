@@ -26,7 +26,14 @@ LABEL org.opencontainers.image.title="hermes-agent-tailscale-railway (hermes)" \
 #     cont-init.d never runs).
 COPY railway-webapp-init.sh start.sh /opt/railway/
 COPY cont-init.sh /etc/cont-init.d/016-railway-webapp
+# Opt-in outbound tailnet access (TAILNET_ACCESS=on): sources only; cont-init
+# installs or removes them on each boot.
+COPY tailnet-init.sh /opt/railway/
+COPY tailnet.py /opt/railway/tailnet/tailnet.py
+COPY tailnet-ssh_config /opt/railway/tailnet/ssh_config
+COPY tailnet-skill.md /opt/railway/tailnet/SKILL.md
 RUN chmod 0755 /opt/railway/railway-webapp-init.sh /opt/railway/start.sh \
+        /opt/railway/tailnet-init.sh \
         /etc/cont-init.d/016-railway-webapp
 
 # Webapp port (Desktop API: /api/status, /api/ws, /api/pty). Private network only.

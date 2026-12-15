@@ -101,6 +101,11 @@ export default defineRailway(() => {
         description: "Tailscale machine name. Your URL is https://<TS_HOSTNAME>.<tailnet>.ts.net.",
       },
       HERMES_PRIVATE_HOST: hermes.env.RAILWAY_PRIVATE_DOMAIN,
+      TAILNET_ACCESS: {
+        value: "off",
+        description:
+          '"on" lets Hermes reach your other Tailscale machines, as far as your access rules allow. Redeploy both services after changing it.',
+      },
       // Template editor default: 30 minutes to open the login link (matches
       // TS_BOOT_TIMEOUT in tailscale/Dockerfile). Same value as healthcheckTimeout.
       RAILWAY_HEALTHCHECK_TIMEOUT_SEC: {
@@ -109,6 +114,15 @@ export default defineRailway(() => {
       },
     },
   });
+
+  // Outbound tailnet access (opt-in): hermes reads the switch and the proxy
+  // host from the tailscale service, so nobody types a hostname. Added here
+  // because the two services reference each other.
+  hermes.variables = {
+    ...hermes.variables,
+    TAILNET_ACCESS: tailscale.env.TAILNET_ACCESS,
+    TAILNET_PROXY_HOST: tailscale.env.RAILWAY_PRIVATE_DOMAIN,
+  };
 
   return project("hermes-agent-tailscale-railway", {
     variables: {
