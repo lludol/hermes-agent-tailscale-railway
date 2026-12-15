@@ -63,23 +63,28 @@ target="http://${HERMES_PRIVATE_HOST}:${HERMES_PORT}"
 case "$TAILNET_ACCESS" in
     off) ;;
     on)
-        self="${RAILWAY_PRIVATE_DOMAIN:-$(hostname)}"
+        # The address comes from this container's own interfaces, never from DNS:
+        # during a deploy RAILWAY_PRIVATE_DOMAIN can still resolve to another
+        # deployment's address, and tailscaled exits if it can't bind it.
+        # A unique local IPv6 address (fc00::/7, Railway's private network) wins;
+        # IPv4 is the fallback for networks without one.
         listen=""
         tries=0
         while [ -z "$listen" ]; do
-            ips="$(getent ahosts "$self" | awk '{print $1}' || true)"
-            v6="$(printf '%s\n' "$ips" | grep ':' | grep -v -e '^::1$' -e '^fe80' | head -n1 || true)"
-            v4="$(printf '%s\n' "$ips" | grep -v -e ':' -e '^127\.' | head -n1 || true)"
+            addrs="$(ip -o addr show scope global 2>/dev/null | grep -v -e tentative -e dadfailed || true)"
+            v6="$(printf '%s\n' "$addrs" | awk '$3 == "inet6" && $4 ~ /^f[cd]/ {sub("/.*", "", $4); print $4; exit}')"
+            v4="$(printf '%s\n' "$addrs" | awk '$3 == "inet" {sub("/.*", "", $4); print $4; exit}')"
             if [ -n "$v6" ]; then
                 listen="[$v6]"
-            elif [ -n "$v4" ]; then
+            elif [ -n "$v4" ] && [ "$tries" -ge 5 ]; then
                 listen="$v4"
             else
                 tries=$((tries + 1))
-                [ "$tries" -lt 30 ] || die "TAILNET_ACCESS=on, but the private network address of '$self' could not be found. Redeploy, or set TAILNET_ACCESS=off."
+                [ "$tries" -lt 30 ] || die "TAILNET_ACCESS=on, but no private network address was found. Redeploy, or set TAILNET_ACCESS=off."
                 sleep 2
             fi
         done
+        printf '%s\n' "$addrs" | awk '{sub("/.*", "", $4); print "[hermes-ts] interface " $2 ": " $4}' >&2
         export TS_SOCKS5_SERVER="$listen:1055"
         export TS_OUTBOUND_HTTP_PROXY_LISTEN="$listen:1080"
         log "outbound tailnet access: on (proxy on $listen, private network only)"
