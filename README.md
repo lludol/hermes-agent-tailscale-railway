@@ -42,6 +42,7 @@ Desktop / browser --HTTPS (tailnet only)--> https://hermes.<tailnet>.ts.net
   tailscale service: tailscale serve --HTTP, private network--> hermes:9120
 ```
 
+- With the optional [outbound access](#reach-your-other-devices-optional), hermes also opens connections to your tailnet, through a proxy on the tailscale service.
 - **hermes** keeps the official entrypoint and s6 supervision. On each boot it writes the Webapp settings (`::`, port 9120) to `config.yaml`, then starts the gateway and its cron scheduler.
 - **tailscale** runs in userspace mode (Railway has no TUN device). Its identity lives on a volume, so it reconnects by itself after restarts.
 
@@ -112,11 +113,87 @@ To change one, edit it and redeploy **hermes**.
 
 ---
 
+## Reach your other devices (optional)
+
+By default traffic only goes **into** Hermes. You can also let Hermes connect to other machines on your tailnet: HTTP APIs, SSH, any TCP service.
+
+**1. Turn it on.** On the **tailscale** service, set `TAILNET_ACCESS=on`, then redeploy **both** services. Your Hermes URL is unavailable for about a minute.
+
+If the **hermes** service has no `TAILNET_ACCESS` variable (you deployed before this option existed), first add these two to it, exactly as written:
+
+```
+TAILNET_ACCESS=${{tailscale.TAILNET_ACCESS}}
+TAILNET_PROXY_HOST=${{tailscale.RAILWAY_PRIVATE_DOMAIN}}
+```
+
+If your tailscale service has no `TAILNET_ACCESS` variable either, add it there.
+
+**2. Limit what Hermes can reach.**
+
+> **Warning:** Tailscale's default policy allows everything. Until you change it, Hermes can reach **every device** on your tailnet.
+
+Define the tags in your [access controls](https://login.tailscale.com/admin/acls), **replace** the allow-all rule, and add what you need. In this example, `tag:server` is the machine Hermes may reach, on port 443 only:
+
+```json
+{
+  "tagOwners": {
+    "tag:hermes": ["autogroup:admin"],
+    "tag:server": ["autogroup:admin"]
+  },
+  "grants": [
+    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"] },
+    { "src": ["autogroup:member"], "dst": ["tag:hermes"], "ip": ["tcp:443"] },
+    { "src": ["tag:hermes"], "dst": ["tag:server"], "ip": ["tcp:443"] }
+  ]
+}
+```
+
+The first rule keeps your own devices talking to each other, and the second keeps Hermes reachable from them. Removing the allow-all rule also removes any other access you relied on, including to tagged machines: add rules for it.
+
+If your policy file uses the older `acls` form, the last rule is `{ "action": "accept", "src": ["tag:hermes"], "dst": ["tag:server:443"] }`.
+
+Then put the tags on your machines, either way:
+
+- **Admin console** (after sign-in): on the [Machines page](https://login.tailscale.com/admin/machines), open the `hermes` machine's menu, choose **Edit tags** and add `tag:hermes`. Tag the other machine `tag:server` the same way.
+- **Auth key** (before the first sign-in): generate an [auth key](https://login.tailscale.com/admin/settings/keys) with the tag `tag:hermes` and set it as `TS_AUTHKEY` on the **tailscale** service. It replaces the login link.
+
+**3. Test it** from the Hermes terminal, or ask Hermes in chat:
+
+```sh
+tailnet status
+tailnet curl https://<device>.<tailnet>.ts.net:<port>/
+```
+
+| Command | Use |
+|---|---|
+| `tailnet curl <url>` | HTTP requests |
+| `tailnet ssh user@<device>.<tailnet>.ts.net` | SSH. Plain `ssh`, `scp` and `git` also work with `*.ts.net` names and 100.x IPs |
+| `tailnet scp <file> user@<device>.<tailnet>.ts.net:` | Copy files |
+| `tailnet env <command>` | Any program that honors `ALL_PROXY`, `HTTP_PROXY` or `HTTPS_PROXY` |
+| `tailnet status` | Check that the proxy answers |
+
+For SSH, Hermes needs its own key: run `ssh-keygen` in the Hermes terminal and add the public key to the other machine.
+
+Hermes also gets a `tailnet-access` skill that tells it how to use these.
+
+**4. Limitations**
+
+- Use full `*.ts.net` names or 100.x IPs. Short names are not supported: the Hermes container has no MagicDNS.
+- TCP through `tailnet` and `ssh`. ICMP ping does not work; try a TCP or HTTP request instead. UDP is not wired up.
+- Modest throughput (userspace networking): fine for APIs and SSH, not for bulk data.
+- Programs that ignore proxy variables can't use `tailnet env`.
+
+To turn it off, set `TAILNET_ACCESS=off` and redeploy both services. The command, the SSH settings and the skill are removed.
+
+---
+
 ## Security
 
 - **No public endpoint.** Hermes is reachable only on Railway's private network; the only way in from outside is the Tailscale machine on your tailnet.
 - **Sign-in always on.** A non-loopback Webapp can't run without a sign-in provider.
-- **No path into your tailnet.** The Tailscale machine runs in userspace with no proxy: nothing in either container can reach your other devices.
+- **No path into your tailnet by default; when enabled, limited by your Tailscale access rules.** With `TAILNET_ACCESS=off` there is no proxy, and nothing in either container can reach your other devices.
+- **The optional proxy has no password.** Anything on the project's Railway private network can use it (ports 1055 and 1080). By default that is only this template's two services, so don't add services you don't trust to the same project environment. It listens on the private network address only, so devices on your tailnet can't use it.
+- **The access rules are the only limit.** The proxy also reaches the public internet (which Hermes can already do directly). `tailnet` and the SSH settings send only `*.ts.net` names and Tailscale IPs through it, but that is routing, not protection: the agent has a terminal and can use the proxy directly.
 - **The login link only appears in your Railway logs.** Whoever opens it first picks the Tailscale account, so don't share logs before signing in.
 - **Tailscale state is root-only**, in its own container and volume, out of reach of the agent.
 - **The agent can read its own sign-in variables** (it has a terminal). No Tailscale credential is ever on the hermes service.
@@ -171,6 +248,14 @@ The **hermes** volume is backed up **daily**. Check **hermes → Backups** shows
 **Stopped working after months:** the machine key expired. Restart the tailscale service, open the new link, then disable key expiry.
 
 **"Invalid credentials":** copy the values again from the **hermes** Variables tab.
+
+**`tailnet: proxy not reachable`:** `TAILNET_ACCESS` is not `on` on the tailscale service, or that service is not ready yet. Check its logs for `outbound tailnet access: on`.
+
+**`tailnet: command not found`:** the **hermes** service doesn't have `TAILNET_ACCESS=on`. See [Reach your other devices](#reach-your-other-devices-optional), step 1, and redeploy **hermes**.
+
+**`tailnet: cannot reach <device>`** (refused or timed out): your access rules don't allow `tag:hermes` to that port, or nothing listens on the device's tailnet interface (a service bound to `127.0.0.1` or to a LAN address only may not be reachable).
+
+**A short name doesn't resolve:** use the full `<device>.<tailnet>.ts.net` name.
 
 **Browser tool fails (Chromium exit -6):** expected on Railway for now, see the known limitation above.
 
