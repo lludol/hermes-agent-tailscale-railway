@@ -17,6 +17,9 @@
 #   HERMES_PORT         Hermes Webapp port (default: 9120)
 #   TAILNET_ACCESS      on: let Hermes reach your other tailnet machines through a
 #                       SOCKS5 (1055) and HTTP (1080) proxy (default: off)
+#   TAILNET_DOMAIN      this tailnet's domain (MagicDNS suffix, e.g. tail1234.ts.net),
+#                       passed on to hermes: only names under it go to the tailnet.
+#                       The ready banner shows the value to set.
 #   TS_AUTHKEY          unattended login instead of the login link
 #   TS_SERVE_ARGS       listener flags for `tailscale serve` (default: --https=443).
 #                       The CI end-to-end test uses --http=80 with a local
@@ -142,6 +145,26 @@ json_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n1; }
         set -- "$@" "" \
                "Outbound tailnet access is ENABLED: your Tailscale access rules decide" \
                "what Hermes can reach. The default rules allow every device."
+        suffix="$(ts status --json --peers=false 2>/dev/null | json_field MagicDNSSuffix)"
+        suffix="${suffix%.}"
+        wanted="$(printf '%s' "${TAILNET_DOMAIN:-}" | tr '[:upper:]' '[:lower:]')"
+        wanted="${wanted%.}"
+        if [ -z "$suffix" ]; then
+            set -- "$@" "" "This tailnet's domain is unknown (MagicDNS off?): Hermes reaches" \
+                   "tailnet machines by 100.x IP only."
+        elif [ -z "$wanted" ]; then
+            set -- "$@" "" "To let Hermes reach your machines by name, set" \
+                   "" "    TAILNET_DOMAIN=$suffix" "" \
+                   "on this tailscale service and redeploy both services." \
+                   "Until then, Hermes reaches tailnet machines by 100.x IP only."
+        elif [ "$wanted" != "$suffix" ]; then
+            set -- "$@" "" "WARNING: TAILNET_DOMAIN=${TAILNET_DOMAIN:-} but this tailnet is $suffix." \
+                   "Hermes will not reach machines here by name. Set" \
+                   "" "    TAILNET_DOMAIN=$suffix" "" \
+                   "on this tailscale service and redeploy both services."
+        else
+            set -- "$@" "Tailnet names Hermes can use: *.$suffix"
+        fi
     fi
     banner "$@"
 ) &
