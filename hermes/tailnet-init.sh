@@ -66,7 +66,7 @@ unroute() {
     [ -d "$ENV_DIR" ] && [ -d "$STATE/env" ] || return 0
     for name in $PROXY_NAMES NO_PROXY no_proxy; do
         file="$ENV_DIR/$name"
-        [ -f "$file" ] && [ -f "$STATE/env/$name" ] || continue
+        if [ ! -f "$file" ] || [ ! -f "$STATE/env/$name" ]; then continue; fi
         [ "$(cat "$file")" = "$(cat "$STATE/env/$name")" ] || continue
         if [ -f "$STATE/orig/$name" ]; then
             cp "$STATE/orig/$name" "$file"
