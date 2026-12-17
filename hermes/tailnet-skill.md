@@ -10,9 +10,11 @@ platforms: [linux]
 # Reaching the user's tailnet
 
 Machines on the user's Tailscale tailnet are reachable from this container by
-full `*.ts.net` name or 100.x IP: plain `curl`, Python and other programs that
-honor the HTTP(S)_PROXY variables work as is. The `tailnet` command always
-works, also when the user set their own proxy variables:
+100.x IP, and by name under the tailnet's domain when TAILNET_DOMAIN is set
+(`tailnet status` shows it). HTTP(S) clients that honor the HTTP(S)_PROXY
+variables (`curl`, Python urllib/httpx/requests) work as is; aiohttp without
+`trust_env=True`, stdio MCP servers and Node `fetch` do not. The `tailnet`
+command always works, also when the user set their own proxy variables:
 
 - HTTP: `tailnet curl http://device.tailnet-name.ts.net:8080/`
 - SSH and files: `tailnet ssh user@device.tailnet-name.ts.net`, `tailnet scp ...`
@@ -22,7 +24,8 @@ works, also when the user set their own proxy variables:
 
 Rules:
 
-- Use full `*.ts.net` names or 100.x IPs. Short names are not supported.
+- Use full names under the tailnet's domain or 100.x IPs. Short names are not
+  supported, and other `*.ts.net` names are public sites, not the tailnet.
 - ICMP ping does not work. Check a machine with a TCP or HTTP request instead.
 - If a machine can't be reached, the user's Tailscale access rules may not
   allow it, or nothing listens on that port. Tell the user; do not scan.
