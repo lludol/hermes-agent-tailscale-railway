@@ -51,7 +51,11 @@ ENV_DIR=/run/s6/container_environment
 STATE=/run/hermes-tailnet-router
 # tailnet-router listens here; keep in sync with tailnet.py and tailnet-router/run.
 ROUTER_URL=http://127.0.0.1:1081
-NO_PROXY_LIST="localhost,127.0.0.1,::1,[::1],.railway.internal"
+# No "[::1]" entry, although urllib bypasses bracketed IPv6 hosts only for a
+# bracketed entry: httpx (Hermes's LLM transport) then fails every request with
+# "InvalidURL: Invalid port". A request to [::1] reaches the router, which
+# connects it directly, so it still works.
+NO_PROXY_LIST="localhost,127.0.0.1,::1,.railway.internal"
 PROXY_NAMES="HTTP_PROXY HTTPS_PROXY http_proxy https_proxy"
 
 env_get() { printenv "$1" || true; }
