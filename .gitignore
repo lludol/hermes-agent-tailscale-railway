@@ -11,6 +11,9 @@
 !.railway/template.json
 !.railway/overview.md
 
+# Local test logs (scripts/test-local.sh)
+.test-artifacts/
+
 # Node (Railway IaC SDK)
 node_modules/
 

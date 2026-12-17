@@ -15,8 +15,10 @@
 #
 # 5. Outbound tailnet access (TAILNET_ACCESS) against a second Headscale with
 #    access rules and a peer running HTTP and SSH: nothing changes when off;
-#    `tailnet` works when on; public traffic skips the proxy; denied rules fail
-#    with a readable error.
+#    when on, `tailnet` works and Hermes's own processes reach the tailnet
+#    through the tailnet-router service (plain curl/urllib, no wrapper) while
+#    public traffic connects directly; user proxy variables turn that routing
+#    off; denied rules fail with a readable error.
 #
 # Optional real-tailnet test: TS_INTERACTIVE=1 prints the login link and waits
 # for you to open it (or export TS_AUTHKEY for an unattended run). It then checks
@@ -57,6 +59,7 @@ OUT_NODE="hermes-out-node-${RUN_ID}"
 OUT_PEER="hermes-out-peer-${RUN_ID}"
 OUT_WEB="hermes-out-web-${RUN_ID}"
 OUT_HERMES="hermes-out-hermes-${RUN_ID}"
+OUT_USERPROXY="hermes-out-userproxy-${RUN_ID}"
 OUT_DIR=""
 # Plain upstream Tailscale image for the e2e client, read from tailscale/Dockerfile.
 dockerfile_arg() { sed -n "s/^ARG $2=//p" "$ROOT/$1/Dockerfile" | head -n1; }
@@ -92,7 +95,7 @@ cleanup() {
         docker rm -f "$TS_NAME" >/dev/null 2>&1 || true
     fi
     docker rm -f "$NAME" "$HS_NAME" "$E2E_NODE" "$E2E_CLIENT" >/dev/null 2>&1 || true
-    docker rm -f -v "$OUT_WEB" "$OUT_HERMES" "$OUT_NODE" "$OUT_PEER" "$OUT_HS" >/dev/null 2>&1 || true
+    docker rm -f -v "$OUT_WEB" "$OUT_HERMES" "$OUT_USERPROXY" "$OUT_NODE" "$OUT_PEER" "$OUT_HS" >/dev/null 2>&1 || true
     [ -n "$OUT_DIR" ] && rm -rf "$OUT_DIR"
     docker volume rm "$VOL" "$TS_VOL" >/dev/null 2>&1 || true
     docker network rm "$NET" >/dev/null 2>&1 || true
@@ -439,6 +442,32 @@ artifacts() {
         /etc/ssh/ssh_config.d/50-hermes-tailnet.conf /opt/data/skills/tailnet-access 2>/dev/null' || true
 }
 proxy_ports() { docker exec "$1" netstat -tln | grep -cE ':(1055|1080) ' || true; }
+# Gateway routing (tailnet-router service + proxy variables for every Hermes process).
+ROUTER_URL="http://127.0.0.1:1081"
+NO_PROXY_LIST="localhost,127.0.0.1,::1,.railway.internal"
+PROXY_RE='^(http|https|all|no)_proxy'
+# as_gateway CONTAINER CMD... : as the hermes user, with the environment s6 gives
+# every Hermes process (the gateway, its terminal, the services).
+as_gateway() {
+    local c="$1"; shift
+    docker exec -u hermes "$c" env PATH=/command:/usr/bin:/bin with-contenv env HOME=/opt/data "$@"
+}
+# Proxy variables cont-init left for Hermes's processes, as NAME=value lines.
+contenv_proxy() {
+    docker exec "$1" sh -c 'cd /run/s6/container_environment && for f in *; do echo "$f=$(cat "$f")"; done' \
+        | grep -iE "${PROXY_RE}=" || true
+}
+# Environment of the running gateway process (read as hermes: no CAP_SYS_PTRACE).
+gateway_env() {
+    docker exec -u hermes "$1" sh -c 'pid="$(pgrep -of "[g]ateway run")" && tr "\0" "\n" <"/proc/$pid/environ"' \
+        || echo "no-gateway-process"
+}
+router_state() { docker exec "$1" /command/s6-svstat /run/service/tailnet-router 2>&1 || true; }
+down_seconds() { sed -n 's/^down ([^)]*) \([0-9]*\) seconds.*/\1/p' <<<"$1"; }
+# Local addresses listening on port 1081 (hex 0439), from /proc.
+router_listen() { docker exec "$1" cat /proc/net/tcp /proc/net/tcp6 | awk '$4 == "0A" && $2 ~ /:0439$/ {print $2}'; }
+urlopen='import sys, urllib.request
+print(urllib.request.urlopen(sys.argv[1], timeout=30).read().decode().strip())'
 
 # --------------------------------------------------------------------------
 step "Outbound tailnet access: off (default)"
@@ -460,6 +489,18 @@ case "$msg" in
     *"outbound tailnet access is off"*) pass "status explains that access is off" ;;
     *) fail "unexpected status while off: $msg" ;;
 esac
+[ -z "$(contenv_proxy "$NAME")" ] && pass "hermes: no proxy variables in /run/s6/container_environment" \
+    || fail "proxy variables while off: $(contenv_proxy "$NAME")"
+env_out="$(gateway_env "$NAME")"
+grep -q '^HERMES_HOME=' <<<"$env_out" && ! grep -qiE "${PROXY_RE}=" <<<"$env_out" \
+    && pass "hermes: the gateway process has no proxy variables" \
+    || fail "gateway environment while off: $(grep -iE "${PROXY_RE}=|no-gateway" <<<"$env_out")"
+state1="$(router_state "$NAME")"; sleep 4; state2="$(router_state "$NAME")"
+s1="$(down_seconds "$state1")"; s2="$(down_seconds "$state2")"
+[ -n "$s1" ] && [ -n "$s2" ] && [ "$s2" -gt "$s1" ] \
+    && pass "tailnet-router service is down and not restarting ($state2)" \
+    || fail "tailnet-router while off: '$state1' then '$state2'"
+[ -z "$(router_listen "$NAME")" ] && pass "nothing listens on port 1081" || fail "port 1081 open while off"
 docker rm -f "$OUT_NODE" >/dev/null
 msg="$(docker run --rm -e TAILNET_ACCESS=yes "$TS_IMAGE" 2>&1)" && fail "TAILNET_ACCESS=yes was accepted"
 case "$msg" in
@@ -506,7 +547,25 @@ skills="$(on_hermes "$OUT_HERMES" hermes skills list 2>&1 || true)"
 grep -q 'tailnet-access' <<<"$skills" \
     && pass "Hermes lists the tailnet-access skill" || fail "skill not listed by Hermes"
 
-t() { on_hermes "$OUT_HERMES" tailnet "$@"; }
+grep -q "\[railway-init\] Hermes's own connections: .*tailnet-router" <<<"$out_logs" \
+    && pass "boot log: Hermes's own connections go through the tailnet-router" || fail "gateway routing log line missing"
+case "$(router_state "$OUT_HERMES")" in
+    up*", ready "*) pass "tailnet-router service up and ready" ;;
+    *) fail "tailnet-router not up: $(router_state "$OUT_HERMES")" ;;
+esac
+[ "$(docker exec "$OUT_HERMES" ps -o user= -p "$(docker exec "$OUT_HERMES" pgrep -of '[t]ailnet serve')")" = hermes ] \
+    && pass "the router runs as the hermes user" || fail "router not running as hermes"
+env_out="$(gateway_env "$OUT_HERMES")"
+want="$(printf '%s\n' "HTTPS_PROXY=$ROUTER_URL" "HTTP_PROXY=$ROUTER_URL" "NO_PROXY=$NO_PROXY_LIST" \
+    "http_proxy=$ROUTER_URL" "https_proxy=$ROUTER_URL" "no_proxy=$NO_PROXY_LIST" | sort)"
+got="$(grep -iE "${PROXY_RE}=" <<<"$env_out" | sort)"
+[ "$got" = "$want" ] && pass "gateway process: HTTP(S)_PROXY=$ROUTER_URL, NO_PROXY=$NO_PROXY_LIST (both cases)" \
+    || fail "gateway proxy variables: $(tr '\n' ' ' <<<"$got")"
+[ "$(router_listen "$OUT_HERMES")" = "0100007F:0439" ] && pass "router listens on 127.0.0.1:1081 only (not 0.0.0.0 or ::)" \
+    || fail "router listens on: $(router_listen "$OUT_HERMES" | tr '\n' ' ')"
+
+# Everything below runs with the gateway's environment, as the agent's terminal does.
+t() { as_gateway "$OUT_HERMES" tailnet "$@"; }
 st=""
 for _ in $(seq 1 30); do
     st="$(t curl -s -m 10 "http://${PEER_NAME}:8000/" 2>/dev/null || true)"
@@ -521,6 +580,23 @@ msg="$(t status)" && pass "tailnet status: $msg" || fail "tailnet status failed"
     && pass "tailnet env: ALL_PROXY alone" || fail "tailnet env (ALL_PROXY)"
 size="$(t curl -s -m 60 "http://${PEER_NAME}:8000/big" | wc -c)"
 [ "$size" = 5000000 ] && pass "5 MB download through the proxy (MTU 1200)" || fail "download truncated: $size bytes"
+[ "$(on_hermes "$OUT_HERMES" tailnet curl -s -m 20 "http://${PEER_NAME}:8000/")" = peer-ok ] \
+    && pass "tailnet curl also works without the global proxy variables" || fail "tailnet curl without global variables"
+
+# Hermes's own connections: plain programs, no wrapper (group chats, MCP, models).
+[ "$(as_gateway "$OUT_HERMES" /usr/bin/python3 -c "$urlopen" "http://${PEER_NAME}:8000/" 2>&1)" = peer-ok ] \
+    && pass "plain python urllib reaches the peer by *.ts.net name" || fail "plain urllib by name"
+[ "$(as_gateway "$OUT_HERMES" /usr/bin/python3 -c "$urlopen" "http://${peer_ip}:8000/" 2>&1)" = peer-ok ] \
+    && pass "plain python urllib reaches the peer by 100.x IP" || fail "plain urllib by IP"
+[ "$(as_gateway "$OUT_HERMES" curl -s -m 20 "http://${PEER_NAME}:8000/")" = peer-ok ] \
+    && pass "plain curl reaches the peer by name" || fail "plain curl by name"
+[ "$(as_gateway "$OUT_HERMES" curl -s -p -m 20 "http://${PEER_NAME}:8000/")" = peer-ok ] \
+    && pass "plain curl through a CONNECT tunnel (how HTTPS goes) by name" || fail "plain curl CONNECT by name"
+size="$(as_gateway "$OUT_HERMES" curl -s -m 60 "http://${PEER_NAME}:8000/big" | wc -c)"
+[ "$size" = 5000000 ] && pass "5 MB download with plain curl" || fail "plain curl download truncated: $size bytes"
+verbose="$(as_gateway "$OUT_HERMES" curl -sv -m 10 -o /dev/null http://127.0.0.1:9120/api/status 2>&1 || true)"
+grep -q ':1081' <<<"$verbose" && fail "local request went through the router" \
+    || pass "NO_PROXY: local addresses skip the router"
 
 ssh_opts=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=20)
 [ "$(t ssh "${ssh_opts[@]}" "root@${PEER_NAME}" echo ssh-ok)" = ssh-ok ] && pass "tailnet ssh" || fail "tailnet ssh"
@@ -541,13 +617,20 @@ step "Outbound tailnet access: public internet"
 code="$(on_hermes "$OUT_HERMES" curl -s -o /dev/null -m 30 -w '%{http_code}' -x "socks5h://${OUT_NODE}:1055" https://example.com/ || true)"
 [ "$code" = 200 ] && pass "observed: the SOCKS proxy also reaches the public internet (https://example.com -> 200)" \
     || fail "behavior changed: public URL through the proxy -> $code"
-env_vars="$(on_hermes "$OUT_HERMES" env | grep -ci '_proxy=' || true)"
-[ "$env_vars" = 0 ] && pass "no global proxy variables on hermes" || fail "proxy variables set globally"
-verbose="$(on_hermes "$OUT_HERMES" curl -sv -m 30 -o /dev/null https://example.com/ 2>&1 || true)"
-grep -qiE 'proxy|socks' <<<"$verbose" \
-    && fail "plain curl used a proxy" || pass "plain curl to a public URL does not use the proxy"
+code="$(as_gateway "$OUT_HERMES" curl -s -o /dev/null -m 30 -w '%{http_code}' https://example.com/ || true)"
+[ "$code" = 200 ] && pass "plain curl to a public HTTPS URL through the router -> 200" || fail "plain curl public -> $code"
 # With the proxy host broken, public traffic must still work and tailnet must not.
 docker exec "$OUT_HERMES" sh -c 'echo no-such-host.invalid >/etc/hermes-tailnet.conf'
+code="$(as_gateway "$OUT_HERMES" curl -s -o /dev/null -m 30 -w '%{http_code}' https://example.com/ || true)"
+[ "$code" = 200 ] && pass "proxy host broken: the router still connects public URLs directly (curl -> 200)" \
+    || fail "router public with broken proxy -> $code"
+msg="$(as_gateway "$OUT_HERMES" /usr/bin/python3 -c 'import urllib.request; print(urllib.request.urlopen("https://example.com/", timeout=30).status)' 2>&1 || true)"
+[ "$msg" = 200 ] && pass "proxy host broken: plain python urllib to a public URL -> 200" || fail "urllib public with broken proxy: $msg"
+msg="$(as_gateway "$OUT_HERMES" curl -sS -m 30 -w ' %{http_code}' "http://${PEER_NAME}:8000/" 2>&1 || true)"
+case "$msg" in
+    *"tailnet: proxy not reachable at no-such-host.invalid:1055"*" 502") pass "proxy host broken: tailnet destinations fail with 502 and a readable error" ;;
+    *) fail "tailnet destination with a broken proxy: $msg" ;;
+esac
 code="$(t curl -s -o /dev/null -m 30 -w '%{http_code}' https://example.com/ || true)"
 [ "$code" = 200 ] && pass "tailnet curl connects public URLs directly, not through the proxy" || fail "tailnet curl public -> $code"
 code="$(t env curl -s -o /dev/null -m 30 -w '%{http_code}' https://example.com/ || true)"
@@ -572,12 +655,50 @@ case "$msg" in
     *"tailnet: cannot reach ${PEER_NAME}:8000"*"access rules"*) pass "readable error: $(printf '%s' "$msg" | grep '^tailnet:')" ;;
     *) fail "no readable error when denied: $msg" ;;
 esac
+msg="$(as_gateway "$OUT_HERMES" curl -s -m 60 -w ' %{http_code}' "http://${PEER_NAME}:8000/" || true)"
+case "$msg" in
+    *"tailnet: cannot reach ${PEER_NAME}:8000 on the tailnet"*"access rules"*" 502") pass "plain curl when denied: 502 with the same readable error" ;;
+    *) fail "plain curl when denied: $msg" ;;
+esac
+grep -q "^tailnet: cannot reach ${PEER_NAME}:8000 on the tailnet" <<<"$(docker logs "$OUT_HERMES" 2>&1)" \
+    && pass "the router logs the failed tailnet connection" || fail "router did not log the denied connection"
+
+# --------------------------------------------------------------------------
+step "Outbound tailnet access: user proxy variables turn gateway routing off"
+docker run -d --name "$OUT_USERPROXY" --network "$NET" -e TAILNET_ACCESS=on -e TAILNET_PROXY_HOST="$OUT_NODE" \
+    -e HTTPS_PROXY=http://example.invalid:1 "$IMAGE" >/dev/null || fail "docker run hermes (user proxy)"
+booted=0
+for _ in $(seq 1 60); do
+    up_logs="$(docker logs "$OUT_USERPROXY" 2>&1)"
+    grep -q 'service legacy-services successfully started' <<<"$up_logs" && { booted=1; break; }
+    sleep 2
+done
+[ "$booted" = 1 ] && pass "hermes with HTTPS_PROXY set booted" || { docker logs --tail 40 "$OUT_USERPROXY" >&2; fail "hermes (user proxy) did not boot"; }
+grep -q '\[railway-init\] WARNING: proxy variables are set on this service (HTTPS_PROXY)' <<<"$up_logs" \
+    && pass "boot log warns that gateway routing is off because of user proxy variables" || fail "user proxy warning missing"
+[ "$(contenv_proxy "$OUT_USERPROXY")" = "HTTPS_PROXY=http://example.invalid:1" ] \
+    && pass "the user's HTTPS_PROXY is kept, nothing added" || fail "proxy variables: $(contenv_proxy "$OUT_USERPROXY" | tr '\n' ' ')"
+case "$(router_state "$OUT_USERPROXY")" in
+    down*) pass "tailnet-router stays down" ;;
+    *) fail "tailnet-router with user proxy variables: $(router_state "$OUT_USERPROXY")" ;;
+esac
+[ "$(artifacts "$OUT_USERPROXY" | wc -l)" = 4 ] && pass "the tailnet command, ssh config and skill are still installed" \
+    || fail "missing artifacts: $(artifacts "$OUT_USERPROXY")"
+docker rm -f "$OUT_USERPROXY" >/dev/null
 
 # --------------------------------------------------------------------------
 step "Outbound tailnet access: switched off again"
 docker exec -e TAILNET_ACCESS=off "$OUT_HERMES" /opt/railway/tailnet-init.sh
 [ -z "$(artifacts "$OUT_HERMES")" ] && pass "switching off removes the command, configs and skill" \
     || fail "artifacts left behind: $(artifacts "$OUT_HERMES")"
+[ -z "$(contenv_proxy "$OUT_HERMES")" ] && pass "switching off removes the proxy variables" \
+    || fail "proxy variables left behind: $(contenv_proxy "$OUT_HERMES")"
+docker exec "$OUT_HERMES" pkill -f '^/usr/bin/python3 -I /usr/local/bin/tailnet serve' || true
+sleep 3
+case "$(router_state "$OUT_HERMES")" in
+    down*) pass "once switched off, a stopped router is not restarted" ;;
+    *) fail "router after switching off: $(router_state "$OUT_HERMES")" ;;
+esac
 
 step "Real Tailscale account (optional)"
 if [ -z "${TS_AUTHKEY:-}" ] && [ "${TS_INTERACTIVE:-0}" != 1 ]; then
