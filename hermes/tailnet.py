@@ -22,8 +22,10 @@ is decided by the Tailscale access rules.
 
 Python, because the Hermes image ships no SOCKS-capable netcat.
 """
+import errno
 import ipaddress
 import os
+import resource
 import select
 import signal
 import socket
@@ -39,8 +41,11 @@ SELF = "/usr/local/bin/tailnet"
 SOCKS_PORT = 1055
 ROUTER_PORT = 1081  # `tailnet serve`; keep in sync with tailnet-init.sh and tailnet-router/run
 CONNECT_TIMEOUT = 30
-HANDSHAKE_TIMEOUT = 30  # for the client to send its proxy request
-LOCAL_PORTS = set()  # this process's own router ports, never a destination
+HANDSHAKE_TIMEOUT = 30  # for the client to send its whole proxy request
+HEAD_LIMIT = 65536  # request and response heads
+KEEPALIVE = (60, 15, 4)  # idle s, interval s, probes: a dead peer is dropped after ~2 min
+LISTENERS = set()  # (address, port) of this process's routers, never a destination
+HOP_BY_HOP = (b"connection:", b"keep-alive:", b"proxy-connection:")
 TAILNET_NETS = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 # Each device's own Tailscale services (Quad100 and its IPv6 DNS), not tailnet machines.
 NOT_PEERS = {ipaddress.ip_address(a) for a in ("100.100.100.100", "fd7a:115c:a1e0::53")}
@@ -128,9 +133,18 @@ def tailnet_hint():
     return f"a name under {domain} or a 100.x IP" if domain else "a full *.ts.net name or a 100.x IP"
 
 
-def read_exact(sock, count):
+def remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the client did not finish its request in time")
+    return left
+
+
+def read_exact(sock, count, deadline=None):
     data = b""
     while len(data) < count:
+        if deadline is not None:
+            sock.settimeout(remaining(deadline))
         chunk = sock.recv(count - len(data))
         if not chunk:
             raise TailnetError("connection closed by the other side")
@@ -158,15 +172,16 @@ def dial(host, port):
     """Open a TCP connection: through the proxy for tailnet hosts, else direct."""
     host = host.strip("[]")
     if not is_tailnet(host):
-        if port in LOCAL_PORTS and is_loopback(host):
-            raise TailnetError(f"{host}:{port} is this router; not connecting it to itself")
         try:
             sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
-        except OSError as error:
+        except (OSError, UnicodeError) as error:  # UnicodeError: names IDNA cannot encode
             raise TailnetError(
                 f"cannot reach {host}:{port} ({error}). It is not a tailnet address, so it was "
                 f"tried directly; for tailnet machines use {tailnet_hint()}."
             ) from None
+        if is_self(sock):
+            sock.close()
+            raise TailnetError(f"{host}:{port} is this router; not connecting it to itself")
         sock.settimeout(None)
         return sock
     try:
@@ -178,7 +193,9 @@ def dial(host, port):
             address = ipaddress.ip_address(host)
             target = bytes([1 if address.version == 4 else 4]) + address.packed
         except ValueError:
-            name = host.encode("idna")
+            name = host.encode("idna")  # inside the outer try: a bad name closes the proxy socket
+            if len(name) > 255:
+                raise TailnetError("name too long") from None
             target = bytes([3, len(name)]) + name
         sock.sendall(b"\x05\x01\x00" + target + port.to_bytes(2, "big"))
         reply = read_exact(sock, 4)
@@ -186,7 +203,7 @@ def dial(host, port):
             raise TailnetError(f"proxy error {reply[1]}")
         length = {1: 4, 4: 16}.get(reply[3]) or read_exact(sock, 1)[0]
         read_exact(sock, length + 2)
-    except (OSError, TailnetError) as error:
+    except (OSError, TailnetError, UnicodeError) as error:
         sock.close()
         raise TailnetUnreachable(
             f"cannot reach {host}:{port} on the tailnet ({error}). Check your Tailscale access "
@@ -196,15 +213,38 @@ def dial(host, port):
     return sock
 
 
-def is_loopback(host):
+def is_self(sock):
+    """True if a direct connection reached one of this process's routers."""
+    address, port = sock.getpeername()[:2]
+    address = ipaddress.ip_address(address.split("%")[0])
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return (str(address), port) in LISTENERS
+
+
+def keepalive(sock):
+    """TCP keepalive, so a peer that vanished without a FIN or RST is noticed."""
+    idle, interval, count = KEEPALIVE
     try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return host.rstrip(".").lower() == "localhost"
-    return address.is_loopback or address.is_unspecified
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, idle)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, count)
+    except (OSError, AttributeError):
+        pass
+
+
+def shut(*socks, how=socket.SHUT_RDWR):
+    for sock in socks:
+        try:
+            sock.shutdown(how)
+        except OSError:
+            pass
 
 
 def pipe(source, sink):
+    """Copy until EOF, then half-close (the other direction may go on). An error
+    (reset, keepalive timeout) shuts both sockets so the other thread ends too."""
     try:
         while True:
             data = source.recv(65536)
@@ -212,16 +252,48 @@ def pipe(source, sink):
                 break
             sink.sendall(data)
     except OSError:
-        pass
+        shut(source, sink)
+        return
+    shut(sink, how=socket.SHUT_WR)
+
+
+def close_response(source, sink):
+    """Upstream -> client for a forwarded plain-HTTP request: mark the response
+    `Connection: close` (one request per connection, so the client never sends
+    a second request down a connection routed for the first), then copy."""
+    buffer = b""
     try:
-        sink.shutdown(socket.SHUT_WR)
+        while True:
+            while b"\r\n\r\n" not in buffer and len(buffer) <= HEAD_LIMIT:
+                chunk = source.recv(65536)
+                if not chunk:
+                    break
+                buffer += chunk
+            if b"\r\n\r\n" not in buffer:
+                break  # EOF or an oversized head: pass it on unchanged
+            head, buffer = buffer.split(b"\r\n\r\n", 1)
+            status, *fields = head.split(b"\r\n")
+            interim = status[9:10] == b"1"  # "HTTP/1.1 100 Continue": the final head follows
+            fields = [field for field in fields if not field.lower().startswith(HOP_BY_HOP)]
+            if not interim:
+                fields.append(b"Connection: close")
+            sink.sendall(b"\r\n".join([status, *fields, b"", b""]))
+            if not interim:
+                break
+        if buffer:
+            sink.sendall(buffer)
     except OSError:
-        pass
+        shut(source, sink)
+        return
+    pipe(source, sink)
 
 
-def relay(left, right):
-    left.settimeout(None)
-    thread = threading.Thread(target=pipe, args=(right, left), daemon=True)
+def relay(left, right, response=pipe):
+    """Copy both ways between the client (left) and upstream (right)."""
+    for sock in (left, right):
+        sock.settimeout(None)
+        keepalive(sock)
+    thread = threading.Thread(target=response, args=(right, left), daemon=True)
     thread.start()
     pipe(left, right)
     thread.join()
@@ -229,18 +301,18 @@ def relay(left, right):
 
 
 # ---- local router -----------------------------------------------------------
-def serve_socks(client):
-    count = read_exact(client, 2)[1]
-    read_exact(client, count)
+def serve_socks(client, deadline):
+    count = read_exact(client, 2, deadline)[1]
+    read_exact(client, count, deadline)
     client.sendall(b"\x05\x00")
-    _, command, _, kind = read_exact(client, 4)
+    _, command, _, kind = read_exact(client, 4, deadline)
     if kind == 1:
-        host = socket.inet_ntop(socket.AF_INET, read_exact(client, 4))
+        host = socket.inet_ntop(socket.AF_INET, read_exact(client, 4, deadline))
     elif kind == 4:
-        host = socket.inet_ntop(socket.AF_INET6, read_exact(client, 16))
+        host = socket.inet_ntop(socket.AF_INET6, read_exact(client, 16, deadline))
     else:
-        host = read_exact(client, read_exact(client, 1)[0]).decode("idna")
-    port = int.from_bytes(read_exact(client, 2), "big")
+        host = read_exact(client, read_exact(client, 1, deadline)[0], deadline).decode("ascii", "replace")
+    port = int.from_bytes(read_exact(client, 2, deadline), "big")
     zero = b"\x00\x01\x00\x00\x00\x00\x00\x00"
     try:
         if command != 1:
@@ -253,11 +325,12 @@ def serve_socks(client):
     relay(client, upstream)
 
 
-def serve_http(client):
+def serve_http(client, deadline):
     head = b""
     while b"\r\n\r\n" not in head:
+        client.settimeout(remaining(deadline))
         chunk = client.recv(65536)
-        if not chunk or len(head) > 65536:
+        if not chunk or len(head) > HEAD_LIMIT:
             return
         head += chunk
     head, rest = head.split(b"\r\n\r\n", 1)
@@ -276,23 +349,27 @@ def serve_http(client):
         raise
     if connect:
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-    else:
-        # One request per connection, so the next one is routed on its own.
-        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        headers = [h for h in lines[1:] if not h.lower().startswith(("proxy-", "connection:"))]
-        request = [f"{method} {path} {version}", *headers, "Connection: close", "", ""]
-        upstream.sendall("\r\n".join(request).encode("latin-1"))
-    upstream.sendall(rest)
-    relay(client, upstream)
+        upstream.sendall(rest)
+        relay(client, upstream)
+        return
+    # One request per connection, so the next one is routed on its own; an
+    # Upgrade (ws://) keeps its Connection header and becomes a tunnel.
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    upgrade = any(h.lower().startswith("upgrade:") for h in lines[1:])
+    headers = [h for h in lines[1:] if not h.lower().startswith(("proxy-", "connection:", "keep-alive:"))]
+    request = [f"{method} {path} {version}", *headers, "Connection: Upgrade" if upgrade else "Connection: close", "", ""]
+    upstream.sendall("\r\n".join(request).encode("latin-1") + rest)
+    relay(client, upstream, pipe if upgrade else close_response)
 
 
 def handle(client, report=warn):
     with client:
         try:
+            deadline = time.monotonic() + HANDSHAKE_TIMEOUT  # for the whole request, not per read
             client.settimeout(HANDSHAKE_TIMEOUT)
             first = client.recv(1, socket.MSG_PEEK)
             if first:
-                (serve_socks if first == b"\x05" else serve_http)(client)
+                (serve_socks if first == b"\x05" else serve_http)(client, deadline)
         except TailnetError as error:
             report(error)
         except (OSError, ValueError):
@@ -301,7 +378,7 @@ def handle(client, report=warn):
 
 def start_router():
     listener = socket.create_server(("127.0.0.1", 0))
-    LOCAL_PORTS.add(listener.getsockname()[1])
+    LISTENERS.add(listener.getsockname()[:2])
 
     def accept():
         while True:
@@ -362,11 +439,17 @@ def serve(ready_fd=None):
     to ready_fd (s6 readiness notification) once the socket listens."""
     global ANY_TS_NET_WITHOUT_DOMAIN
     ANY_TS_NET_WITHOUT_DOMAIN = False  # Hermes's own traffic: never guess names
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != hard:
+        try:  # each relayed connection holds two descriptors
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+        except (ValueError, OSError):
+            pass
     try:
         listener = socket.create_server(("127.0.0.1", ROUTER_PORT), backlog=128)
     except OSError as error:
         raise TailnetError(f"cannot listen on 127.0.0.1:{ROUTER_PORT} ({error.strerror})") from None
-    LOCAL_PORTS.add(ROUTER_PORT)
+    LISTENERS.add(listener.getsockname()[:2])
     threading.stack_size(512 * 1024)  # two threads per connection; they need little stack
     report = FailureLog()
     if ready_fd is not None:
@@ -380,10 +463,14 @@ def serve(ready_fd=None):
         warn("TAILNET_DOMAIN is not set: Hermes reaches tailnet machines by 100.x IP only. To use "
              "names, set TAILNET_DOMAIN on the tailscale service (its logs show the value) and "
              "redeploy both services.")
+    logged = None
     while True:
         try:
             client, _ = listener.accept()
-        except OSError:  # e.g. out of file descriptors: back off, keep serving
+        except OSError as error:  # e.g. out of file descriptors: back off, keep serving
+            if error.errno in (errno.EMFILE, errno.ENFILE) and (logged is None or time.monotonic() - logged >= 60):
+                logged = time.monotonic()
+                warn(f"out of file descriptors ({error.strerror}); new connections wait")
             time.sleep(0.1)
             continue
         try:
