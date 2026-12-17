@@ -5,10 +5,14 @@
 
 Starts the router as a subprocess against a fake SOCKS5 proxy (standing in for
 the tailscale service) and a local HTTP server (standing in for the public
-internet), then checks which way each connection goes: *.ts.net names and
-Tailscale IPs through the proxy, everything else directly. Standard library only.
+internet), then checks which way each connection goes: names under
+TAILNET_DOMAIN and Tailscale IPs through the proxy, everything else (including
+other tailnets' *.ts.net names) directly. Standard library only.
 """
+import contextlib
 import http.server
+import importlib.util
+import io
 import json
 import os
 import signal
@@ -25,14 +29,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TAILNET_PY = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "hermes", "tailnet.py")
 SECRET = "Bearer do-not-log-me-0123456789"
 
+DOMAIN = "example.ts.net"  # TAILNET_DOMAIN of the main router
+
 # Runs the real CLI (`main(["serve", ...])`) with the proxy config, the proxy
-# port and the router port pointed at this test.
+# port, the router port and the handshake timeout pointed at this test.
 BOOTSTRAP = """
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("tailnet", sys.argv[1])
 tailnet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tailnet)
 tailnet.CONFIG, tailnet.SOCKS_PORT, tailnet.ROUTER_PORT = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+tailnet.HANDSHAKE_TIMEOUT = float(sys.argv[6])
 try:
     sys.exit(tailnet.main(["serve", "--ready-fd", sys.argv[5]]))
 except tailnet.TailnetError as error:
@@ -146,34 +153,109 @@ class Direct(http.server.BaseHTTPRequestHandler):
         pass
 
 
+WORKDIR = tempfile.mkdtemp(prefix="tailnet-router-test-")
+ROUTERS = []
+
+
+def start_router(socks_port, config_text, handshake=30, preexec_fn=None):
+    """Start `tailnet serve` with its own config; returns (process, port, ready pipe, stderr path)."""
+    index = len(ROUTERS)
+    config = os.path.join(WORKDIR, f"config-{index}")
+    with open(config, "w") as handle:
+        handle.write(config_text)
+    port = free_port()
+    ready_r, ready_w = os.pipe()
+    stderr_path = os.path.join(WORKDIR, f"stderr-{index}")
+    with open(stderr_path, "w") as stderr:
+        router = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", BOOTSTRAP, TAILNET_PY, config, str(socks_port), str(port),
+             str(ready_w), str(handshake)],
+            pass_fds=(ready_w,), stderr=stderr, preexec_fn=preexec_fn,
+        )
+    os.close(ready_w)
+    ROUTERS.append(router)
+    return router, port, ready_r, stderr_path
+
+
+def load_module():
+    """tailnet.py imported in this process, for checks of single functions."""
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("tailnet_under_test", TAILNET_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def unit_checks():
+    print("==> routing rule (is_tailnet)")
+    tailnet = load_module()
+    config = os.path.join(WORKDIR, "unit-config")
+    tailnet.CONFIG = config
+    with open(config, "w") as handle:
+        handle.write(f"proxy-host\ndomain={DOMAIN.upper()}.\n")
+    check(tailnet.read_config() == ("proxy-host", DOMAIN), "config: line 1 proxy host, then domain=... (normalized)")
+    check(tailnet.is_tailnet(f"peer.{DOMAIN}") and tailnet.is_tailnet(f"Peer.{DOMAIN}.") and tailnet.is_tailnet(DOMAIN),
+          "TAILNET_DOMAIN set: names under it (and itself) are tailnet")
+    check(not tailnet.is_tailnet("node.other-tailnet.ts.net") and not tailnet.is_tailnet(f"x{DOMAIN}")
+          and not tailnet.is_tailnet(f"{DOMAIN}.evil.com"), "TAILNET_DOMAIN set: other *.ts.net names are not")
+    check(tailnet.is_tailnet("100.64.0.1") and tailnet.is_tailnet("[fd7a:115c:a1e0::1]")
+          and tailnet.is_tailnet("::ffff:100.101.102.103"), "Tailscale IPs are tailnet (v4, v6, v4-mapped)")
+    check(not tailnet.is_tailnet("100.100.100.100") and not tailnet.is_tailnet("fd7a:115c:a1e0::53")
+          and not tailnet.is_tailnet("100.128.0.1") and not tailnet.is_tailnet("8.8.8.8"),
+          "100.100.100.100, fd7a:115c:a1e0::53 and other IPs are not")
+    with open(config, "w") as handle:
+        handle.write("proxy-host\n")  # TAILNET_DOMAIN unset (also the old one-line format)
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        legacy = tailnet.is_tailnet("node.any.ts.net") and tailnet.is_tailnet("other.ts.net")
+    check(legacy and stderr.getvalue().count("TAILNET_DOMAIN is not set") == 1,
+          "unset, `tailnet` command: any *.ts.net name (as before), with a one-time hint")
+    tailnet.ANY_TS_NET_WITHOUT_DOMAIN = False
+    check(not tailnet.is_tailnet("node.any.ts.net") and tailnet.is_tailnet("100.64.0.1"),
+          "unset, router for Hermes (`serve`): Tailscale IPs only")
+
+
 def main():
     socks = FakeSocks()
     direct = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Direct)
     direct_port = direct.server_address[1]
     threading.Thread(target=direct.serve_forever, daemon=True).start()
-
-    workdir = tempfile.mkdtemp(prefix="tailnet-router-test-")
-    config = os.path.join(workdir, "proxy-host")
-    with open(config, "w") as handle:
-        handle.write("127.0.0.1\n")
-    port = free_port()
-    ready_r, ready_w = os.pipe()
-    stderr_path = os.path.join(workdir, "stderr")
-    with open(stderr_path, "w") as stderr:
-        router = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", BOOTSTRAP, TAILNET_PY, config, str(socks.port), str(port), str(ready_w)],
-            pass_fds=(ready_w,), stderr=stderr,
-        )
-    os.close(ready_w)
     try:
-        run_checks(router, port, ready_r, socks, direct_port, config, stderr_path)
+        unit_checks()
+        router, port, ready_r, stderr_path = start_router(socks.port, f"127.0.0.1\ndomain={DOMAIN}\n")
+        run_checks(router, port, ready_r, socks, direct_port, stderr_path)
+        no_domain_checks(FakeSocks(), direct_port)  # the first proxy was shut down
     finally:
-        router.kill()
-        router.wait()
+        for router in ROUTERS:
+            router.kill()
+            router.wait()
     print(f"\nAll {checks} router checks passed.")
 
 
-def run_checks(router, port, ready_r, socks, direct_port, config, stderr_path):
+def no_domain_checks(socks, direct_port):
+    print("==> TAILNET_DOMAIN unset: Hermes's router routes Tailscale IPs only")
+    router, port, ready_r, stderr_path = start_router(socks.port, "127.0.0.1\n")
+    check(os.read(ready_r, 16) == b"\n", "ready")
+    proxy = f"http://127.0.0.1:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy}))
+    with opener.open("http://100.101.102.104:8000/", timeout=20) as response:
+        check(json.loads(response.read())["via"] == "tailnet", "100.x IP -> SOCKS proxy")
+    count = len(socks.targets)
+    try:
+        opener.open(f"http://peer.{DOMAIN}:8000/", timeout=30)
+        code, body = 200, ""
+    except urllib.error.HTTPError as error:
+        code, body = error.code, error.read().decode()
+    check(code == 502 and "tried directly" in body and len(socks.targets) == count,
+          "*.ts.net name -> tried directly, not sent to the proxy")
+    time.sleep(0.3)
+    with open(stderr_path) as handle:
+        log = handle.read()
+    check("TAILNET_DOMAIN is not set: Hermes reaches tailnet machines by 100.x IP only" in log,
+          "startup warning explains that names need TAILNET_DOMAIN")
+
+
+def run_checks(router, port, ready_r, socks, direct_port, stderr_path):
     print("==> tailnet serve: startup")
     ready = os.read(ready_r, 16)  # blocks until the router reports readiness (or dies)
     check(ready == b"\n", "readiness: one newline on the notification fd")
@@ -206,6 +288,14 @@ def run_checks(router, port, ready_r, socks, direct_port, config, stderr_path):
           "other destination -> connected directly, proxy not used")
     reply = get(f"http://localhost:{direct_port}/")
     check(reply["via"] == "direct", "names that are not *.ts.net -> directly")
+    count = len(socks.targets)
+    try:
+        get("http://node.other-tailnet.ts.net:8000/")
+        code, body = 200, ""
+    except urllib.error.HTTPError as error:
+        code, body = error.code, error.read().decode()
+    check(code == 502 and "tried directly" in body and len(socks.targets) == count,
+          "another tailnet's *.ts.net name (e.g. Funnel) -> tried directly, never sent to the proxy")
 
     print("==> CONNECT (HTTPS through HTTPS_PROXY)")
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:

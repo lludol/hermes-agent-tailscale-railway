@@ -3,13 +3,19 @@
 
 Installed as /usr/local/bin/tailnet when TAILNET_ACCESS=on. The tailscale
 service runs a SOCKS5 proxy that also reaches the public internet, so this tool
-sends only tailnet destinations to it (*.ts.net names and Tailscale IPs);
-everything else is connected directly. `curl` and `env` do that with a small
-router on 127.0.0.1 that lives as long as the command.
+sends only destinations on the user's own tailnet to it: Tailscale IPs, and
+names under TAILNET_DOMAIN (the tailnet's MagicDNS suffix, e.g. tail1234.ts.net).
+Other *.ts.net names (e.g. Funnel nodes of other tailnets) and everything else
+are connected directly. `curl` and `env` do that with a small router on
+127.0.0.1 that lives as long as the command.
+
+Without TAILNET_DOMAIN, the `tailnet` command still sends every *.ts.net name
+to the proxy (as before the variable existed) and prints a hint, while
+`tailnet serve` routes Tailscale IPs only.
 
 `tailnet serve` runs the same router on 127.0.0.1:1081 until killed. It is the
 s6 service tailnet-router; Hermes's own processes reach it through the
-HTTP(S)_PROXY variables that cont-init sets (see /opt/railway/tailnet-init.sh).
+HTTP(S)_PROXY variables (see /opt/railway/tailnet-init.sh and tailnet-router/run).
 
 This routing is a convenience, not a security boundary: what Hermes can reach
 is decided by the Tailscale access rules.
@@ -27,7 +33,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-CONFIG = "/etc/hermes-tailnet.conf"  # one line: the proxy host
+# Line 1: the proxy host. Then optional key=value lines: domain=<TAILNET_DOMAIN>.
+CONFIG = "/etc/hermes-tailnet.conf"
 SELF = "/usr/local/bin/tailnet"
 SOCKS_PORT = 1055
 ROUTER_PORT = 1081  # `tailnet serve`; keep in sync with tailnet-init.sh and tailnet-router/run
@@ -35,13 +42,21 @@ CONNECT_TIMEOUT = 30
 HANDSHAKE_TIMEOUT = 30  # for the client to send its proxy request
 LOCAL_PORTS = set()  # this process's own router ports, never a destination
 TAILNET_NETS = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+# Each device's own Tailscale services (Quad100 and its IPv6 DNS), not tailnet machines.
+NOT_PEERS = {ipaddress.ip_address(a) for a in ("100.100.100.100", "fd7a:115c:a1e0::53")}
+# Without TAILNET_DOMAIN: True routes any *.ts.net name (the explicit `tailnet`
+# command, backward compatible); `tailnet serve` sets it to False (IPs only).
+ANY_TS_NET_WITHOUT_DOMAIN = True
+hinted = False
 USAGE = """usage:
   tailnet curl <curl args...>   curl, e.g. tailnet curl http://device.tailnet.ts.net:8080/
   tailnet ssh <ssh args...>     ssh to a tailnet machine
   tailnet scp <scp args...>     scp from or to a tailnet machine
   tailnet env <command...>      run a command with proxy variables set
   tailnet status                check that the proxy answers
-Use full *.ts.net names or Tailscale 100.x IPs. ICMP ping does not work."""
+  tailnet serve                 the router for Hermes's own connections (s6 service tailnet-router)
+Use names under your tailnet's domain (TAILNET_DOMAIN) or Tailscale 100.x IPs.
+ICMP ping does not work."""
 
 
 class TailnetError(Exception):
@@ -56,25 +71,61 @@ def warn(message):
     print(f"tailnet: {message}", file=sys.stderr, flush=True)
 
 
-def proxy_host():
+def read_config():
+    """(proxy host, tailnet domain or "") from CONFIG."""
     try:
         with open(CONFIG, encoding="ascii") as handle:
-            return handle.read().strip()
+            lines = handle.read().splitlines()
     except FileNotFoundError:
         raise TailnetError(
             "outbound tailnet access is off. Set TAILNET_ACCESS=on on the tailscale "
             "service and redeploy it and hermes."
         ) from None
+    settings = dict(line.split("=", 1) for line in lines[1:] if "=" in line)
+    domain = settings.get("domain", "").strip().rstrip(".").lower()
+    return (lines[0].strip() if lines else ""), domain
+
+
+def proxy_host():
+    return read_config()[0]
+
+
+def tailnet_domain():
+    try:
+        return read_config()[1]
+    except TailnetError:
+        return ""
+
+
+def hint_domain():
+    global hinted
+    if not hinted:
+        hinted = True
+        warn("TAILNET_DOMAIN is not set, so any *.ts.net name goes to the tailnet. Set it to your "
+             "tailnet's domain (the tailscale service logs show it) to limit this to your tailnet.")
 
 
 def is_tailnet(host):
+    """True for the user's own tailnet: Tailscale IPs and names under TAILNET_DOMAIN."""
     host = host.strip("[]").rstrip(".").lower()
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        return host.endswith(".ts.net")
-    # 100.100.100.100 is each device's own Tailscale service, not a tailnet machine.
-    return str(address) != "100.100.100.100" and any(address in net for net in TAILNET_NETS)
+        domain = tailnet_domain()
+        if domain:
+            return host == domain or host.endswith("." + domain)
+        if ANY_TS_NET_WITHOUT_DOMAIN and host.endswith(".ts.net"):
+            hint_domain()
+            return True
+        return False
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address not in NOT_PEERS and any(address in net for net in TAILNET_NETS)
+
+
+def tailnet_hint():
+    domain = tailnet_domain()
+    return f"a name under {domain} or a 100.x IP" if domain else "a full *.ts.net name or a 100.x IP"
 
 
 def read_exact(sock, count):
@@ -114,7 +165,7 @@ def dial(host, port):
         except OSError as error:
             raise TailnetError(
                 f"cannot reach {host}:{port} ({error}). It is not a tailnet address, so it was "
-                "tried directly; for tailnet machines use the full *.ts.net name or 100.x IP."
+                f"tried directly; for tailnet machines use {tailnet_hint()}."
             ) from None
         sock.settimeout(None)
         return sock
@@ -309,6 +360,8 @@ class FailureLog:
 def serve(ready_fd=None):
     """Route connections on 127.0.0.1:ROUTER_PORT until killed. Writes a newline
     to ready_fd (s6 readiness notification) once the socket listens."""
+    global ANY_TS_NET_WITHOUT_DOMAIN
+    ANY_TS_NET_WITHOUT_DOMAIN = False  # Hermes's own traffic: never guess names
     try:
         listener = socket.create_server(("127.0.0.1", ROUTER_PORT), backlog=128)
     except OSError as error:
@@ -319,8 +372,14 @@ def serve(ready_fd=None):
     if ready_fd is not None:
         os.write(ready_fd, b"\n")
         os.close(ready_fd)
-    warn(f"routing Hermes traffic on 127.0.0.1:{ROUTER_PORT}: *.ts.net and Tailscale IPs "
-         "through the tailscale service, everything else directly")
+    domain = tailnet_domain()
+    names = f"names under {domain} and " if domain else ""
+    warn(f"routing Hermes traffic on 127.0.0.1:{ROUTER_PORT}: {names}Tailscale IPs through the "
+         "tailscale service, everything else directly")
+    if not domain:
+        warn("TAILNET_DOMAIN is not set: Hermes reaches tailnet machines by 100.x IP only. To use "
+             "names, set TAILNET_DOMAIN on the tailscale service (its logs show the value) and "
+             "redeploy both services.")
     while True:
         try:
             client, _ = listener.accept()
@@ -359,6 +418,10 @@ def main(args):
     if command == "status":
         open_proxy().close()
         print(f"tailnet: OK. Proxy {proxy_host()}:{SOCKS_PORT} answers; access rules decide what you can reach.")
+        domain = tailnet_domain()
+        print(f"tailnet: names under {domain} and 100.x IPs go to the tailnet." if domain else
+              "tailnet: TAILNET_DOMAIN is not set: Hermes's own connections reach 100.x IPs only; "
+              "this command accepts any *.ts.net name.")
         return 0
     if command == "curl" and rest:
         proxy_host()
@@ -376,7 +439,7 @@ def main(args):
     if command == "connect" and len(rest) in (2, 3):
         host, port = rest[-2], int(rest[-1])
         if rest[0] == "--tailnet-only" and not is_tailnet(host):
-            raise TailnetError(f"{host} is not a tailnet address. Use the full *.ts.net name or 100.x IP.")
+            raise TailnetError(f"{host} is not a tailnet address. Use {tailnet_hint()}.")
         return connect(host, port)
     print(USAGE, file=sys.stdout if command in ("help", "-h", "--help") else sys.stderr)
     return 0 if command in ("help", "-h", "--help") else 2
