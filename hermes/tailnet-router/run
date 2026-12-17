@@ -1,0 +1,32 @@
+#!/command/with-contenv /bin/sh
+# shellcheck shell=sh
+# s6-rc longrun "tailnet-router" (user bundle): `tailnet serve`, the local
+# router that Hermes's own processes reach through HTTP(S)_PROXY when
+# TAILNET_ACCESS=on. *.ts.net names and Tailscale IPs go to the tailscale
+# service's SOCKS5 proxy, everything else is connected directly.
+#
+# cont-init (/opt/railway/tailnet-init.sh) decides: it points the proxy
+# variables at this router, or leaves them alone (access off, or proxy
+# variables set by the user). The gateway (profile-gateways) and the dashboard
+# depend on this service, so readiness (notification-fd 3) is reported only
+# once the socket listens.
+#
+# Off: report ready so nothing waits on it, then exit 0; ./finish exits 125
+# and s6 leaves the slot down without restarting it (like the image's
+# dashboard service).
+
+# Runs as root: resolve commands from system directories only.
+PATH=/command:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+if [ "${HTTPS_PROXY:-}" != http://127.0.0.1:1081 ] || [ ! -x /usr/local/bin/tailnet ]; then
+    echo >&3
+    # Exit only once s6-supervise has recorded the readiness; an exit right
+    # after the write could be seen first and leave s6-rc waiting.
+    s6-svwait -U -t 5000 . || true
+    exit 0
+fi
+
+# Never as root. Skip the drop when already non-root.
+[ "$(/usr/bin/id -u)" = 0 ] || exec /usr/local/bin/tailnet serve --ready-fd 3
+exec s6-setuidgid hermes /usr/local/bin/tailnet serve --ready-fd 3

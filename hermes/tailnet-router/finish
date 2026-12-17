@@ -1,0 +1,15 @@
+#!/command/with-contenv /bin/sh
+# shellcheck shell=sh
+# Companion to ./run. Off: exit 125 ("permanent failure, do not restart"), so
+# the slot stays down. On: exit 0, so s6 restarts the router if it stops.
+# with-contenv reads the current container environment, so a runtime switch
+# off (tailnet-init.sh with TAILNET_ACCESS=off) also parks the slot.
+
+# Runs as root: resolve commands from system directories only.
+PATH=/command:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+if [ "${HTTPS_PROXY:-}" = http://127.0.0.1:1081 ] && [ -x /usr/local/bin/tailnet ]; then
+    exit 0
+fi
+exit 125

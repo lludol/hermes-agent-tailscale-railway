@@ -25,7 +25,8 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck scripts/test-local.sh scripts/upstream-upgrade.sh
-          shellcheck -s sh hermes/railway-webapp-init.sh hermes/tailnet-init.sh hermes/start.sh tailscale/entrypoint.sh
+          shellcheck -s sh hermes/railway-webapp-init.sh hermes/tailnet-init.sh hermes/start.sh tailscale/entrypoint.sh \
+            hermes/tailnet-router/run hermes/tailnet-router/finish
           python3 -c 'import ast, sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]' hermes/tailnet.py scripts/test-tailnet-router.py
 
       - name: tailnet router (unit)
