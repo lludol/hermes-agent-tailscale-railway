@@ -5,6 +5,7 @@ Upstream upgrades are checked daily and tested automatically before they are pub
 ## Upgrades
 
 <!-- upgrades -->
+- 2026-12-17: Hermes Agent v1.0.5 → v1.0.6 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6))
 - 2026-12-16: Hermes Agent v1.0.4 → v1.0.5 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.5))
 - 2026-12-16: Tailscale v1.106.5 → v1.106.6 ([release notes](https://github.com/tailscale/tailscale/releases/tag/v1.106.6))
 - 2026-12-15: Optional outbound access from Hermes to your tailnet (`TAILNET_ACCESS=on`), off by default. See [Reach your other devices](https://github.com/lludol/hermes-agent-tailscale-railway#reach-your-other-devices-optional).
