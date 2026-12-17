@@ -1,32 +1,72 @@
 #!/command/with-contenv /bin/sh
 # shellcheck shell=sh
 # s6-rc longrun "tailnet-router" (user bundle): `tailnet serve`, the local
-# router that Hermes's own processes reach through HTTP(S)_PROXY when
-# TAILNET_ACCESS=on. *.ts.net names and Tailscale IPs go to the tailscale
-# service's SOCKS5 proxy, everything else is connected directly.
+# router for Hermes's own connections when TAILNET_ACCESS=on. Tailnet
+# destinations go to the tailscale service's SOCKS5 proxy, everything else is
+# connected directly.
 #
-# cont-init (/opt/railway/tailnet-init.sh) decides: it points the proxy
-# variables at this router, or leaves them alone (access off, or proxy
-# variables set by the user). The gateway (profile-gateways) and the dashboard
-# depend on this service, so readiness (notification-fd 3) is reported only
-# once the socket listens.
+# cont-init (/opt/railway/tailnet-init.sh) decides and leaves the decision in
+# $STATE. On: this script writes HTTP(S)_PROXY and NO_PROXY into the container
+# environment, then starts the router as the hermes user. The router reports
+# readiness only once it listens, and the gateway (profile-gateways) and the
+# dashboard depend on this service, so nothing that reads the variables starts
+# before the router is up. No cont-init step sees them (they run before this).
 #
 # Off: report ready so nothing waits on it, then exit 0; ./finish exits 125
-# and s6 leaves the slot down without restarting it (like the image's
-# dashboard service).
+# and s6 leaves the slot down (like the image's dashboard service).
+#
+# Fallback: ./finish counts starts that ended before readiness. After 3, this
+# script removes the variables again, logs a warning and reports ready, so
+# Hermes starts with direct connections; then ./finish parks the slot.
 
 # Runs as root: resolve commands from system directories only.
 PATH=/command:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+STATE=/run/hermes-tailnet-router
+ENV_DIR=/run/s6/container_environment
 
-if [ "${HTTPS_PROXY:-}" != http://127.0.0.1:1081 ] || [ ! -x /usr/local/bin/tailnet ]; then
+ready_then_exit() {
     echo >&3
     # Exit only once s6-supervise has recorded the readiness; an exit right
     # after the write could be seen first and leave s6-rc waiting.
     s6-svwait -U -t 5000 . || true
     exit 0
+}
+
+if [ ! -f "$STATE/route" ] || [ ! -x /usr/local/bin/tailnet ]; then
+    ready_then_exit
 fi
 
+failures="$(cat "$STATE/failures" 2>/dev/null || echo 0)"
+if [ "$failures" -ge 3 ]; then
+    /opt/railway/tailnet-init.sh --unroute
+    : >"$STATE/fallback"
+    echo "[tailnet-router] WARNING: Hermes's own connections do not reach the tailnet: the router failed to start ($failures attempts). Public traffic connects directly; the tailnet command still works. Redeploy to try again." >&2
+    ready_then_exit
+fi
+
+for file in "$STATE"/env/*; do
+    install -m 0644 "$file" "$ENV_DIR/${file##*/}"
+done
+
+# The router (hermes) writes a newline to fd 4 once it listens. A root watcher
+# reads it from a FIFO, resets the failure count and passes the readiness on
+# to s6 (fd 3). If the router dies first, the watcher sees EOF and does
+# nothing. Started detached (double fork) so it is not left a zombie of the
+# router.
+fifo="$STATE/ready"
+rm -f "$fifo"
+mkfifo -m 0600 "$fifo"
+(
+    (
+        if read -r _ <"$fifo"; then
+            rm -f "$STATE/failures"
+            echo >&3
+        fi
+    ) &
+)
+exec 3>&-
+
 # Never as root. Skip the drop when already non-root.
-[ "$(/usr/bin/id -u)" = 0 ] || exec /usr/local/bin/tailnet serve --ready-fd 3
-exec s6-setuidgid hermes /usr/local/bin/tailnet serve --ready-fd 3
+[ "$(/usr/bin/id -u)" = 0 ] || exec /usr/local/bin/tailnet serve --ready-fd 4 4>"$fifo"
+exec s6-setuidgid hermes /usr/local/bin/tailnet serve --ready-fd 4 4>"$fifo"

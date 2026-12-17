@@ -36,13 +36,15 @@ RUN chmod 0755 /opt/railway/railway-webapp-init.sh /opt/railway/start.sh \
         /opt/railway/tailnet-init.sh \
         /etc/cont-init.d/016-railway-webapp
 # Router for Hermes's own connections when TAILNET_ACCESS=on (s6-rc longrun, as
-# the hermes user; stays down when off). The gateway (run by profile-gateways)
-# and the dashboard start only once it listens. The build fails here if the
+# the hermes user; stays down when off). It starts after cont-init, and the
+# gateway (run by profile-gateways) and the dashboard start only once it listens
+# (or once it gave up: see tailnet-router/run). The build fails here if the
 # upstream s6-rc layout changes.
 COPY tailnet-router/ /etc/s6-overlay/s6-rc.d/tailnet-router/
 RUN set -e; cd /etc/s6-overlay/s6-rc.d; \
     mkdir tailnet-router/dependencies.d; \
-    touch tailnet-router/dependencies.d/base user/contents.d/tailnet-router \
+    touch tailnet-router/dependencies.d/base tailnet-router/dependencies.d/legacy-cont-init \
+        user/contents.d/tailnet-router \
         profile-gateways/dependencies.d/tailnet-router dashboard/dependencies.d/tailnet-router; \
     chmod 0755 tailnet-router/run tailnet-router/finish
 
