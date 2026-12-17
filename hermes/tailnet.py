@@ -7,6 +7,10 @@ sends only tailnet destinations to it (*.ts.net names and Tailscale IPs);
 everything else is connected directly. `curl` and `env` do that with a small
 router on 127.0.0.1 that lives as long as the command.
 
+`tailnet serve` runs the same router on 127.0.0.1:1081 until killed. It is the
+s6 service tailnet-router; Hermes's own processes reach it through the
+HTTP(S)_PROXY variables that cont-init sets (see /opt/railway/tailnet-init.sh).
+
 This routing is a convenience, not a security boundary: what Hermes can reach
 is decided by the Tailscale access rules.
 
@@ -20,12 +24,16 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 CONFIG = "/etc/hermes-tailnet.conf"  # one line: the proxy host
 SELF = "/usr/local/bin/tailnet"
 SOCKS_PORT = 1055
+ROUTER_PORT = 1081  # `tailnet serve`; keep in sync with tailnet-init.sh and tailnet-router/run
 CONNECT_TIMEOUT = 30
+HANDSHAKE_TIMEOUT = 30  # for the client to send its proxy request
+LOCAL_PORTS = set()  # this process's own router ports, never a destination
 TAILNET_NETS = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 USAGE = """usage:
   tailnet curl <curl args...>   curl, e.g. tailnet curl http://device.tailnet.ts.net:8080/
@@ -38,6 +46,10 @@ Use full *.ts.net names or Tailscale 100.x IPs. ICMP ping does not work."""
 
 class TailnetError(Exception):
     pass
+
+
+class TailnetUnreachable(TailnetError):
+    """A tailnet destination could not be reached (proxy down or refused)."""
 
 
 def warn(message):
@@ -95,6 +107,8 @@ def dial(host, port):
     """Open a TCP connection: through the proxy for tailnet hosts, else direct."""
     host = host.strip("[]")
     if not is_tailnet(host):
+        if port in LOCAL_PORTS and is_loopback(host):
+            raise TailnetError(f"{host}:{port} is this router; not connecting it to itself")
         try:
             sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
         except OSError as error:
@@ -104,7 +118,10 @@ def dial(host, port):
             ) from None
         sock.settimeout(None)
         return sock
-    sock = open_proxy()
+    try:
+        sock = open_proxy()
+    except TailnetError as error:
+        raise TailnetUnreachable(str(error)) from None
     try:
         try:
             address = ipaddress.ip_address(host)
@@ -120,12 +137,20 @@ def dial(host, port):
         read_exact(sock, length + 2)
     except (OSError, TailnetError) as error:
         sock.close()
-        raise TailnetError(
+        raise TailnetUnreachable(
             f"cannot reach {host}:{port} on the tailnet ({error}). Check your Tailscale access "
             "rules and that the device listens on its tailnet interface."
         ) from None
     sock.settimeout(None)
     return sock
+
+
+def is_loopback(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host.rstrip(".").lower() == "localhost"
+    return address.is_loopback or address.is_unspecified
 
 
 def pipe(source, sink):
@@ -144,6 +169,7 @@ def pipe(source, sink):
 
 
 def relay(left, right):
+    left.settimeout(None)
     thread = threading.Thread(target=pipe, args=(right, left), daemon=True)
     thread.start()
     pipe(left, right)
@@ -190,8 +216,12 @@ def serve_http(client):
     parts = urlsplit("//" + url if connect else url)
     try:
         upstream = dial(parts.hostname or "", parts.port or (443 if connect else 80))
-    except TailnetError:
-        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    except TailnetError as error:
+        body = f"tailnet: {error}\n".encode()
+        client.sendall(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n"
+            b"Connection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+        )
         raise
     if connect:
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -205,20 +235,22 @@ def serve_http(client):
     relay(client, upstream)
 
 
-def handle(client):
+def handle(client, report=warn):
     with client:
         try:
+            client.settimeout(HANDSHAKE_TIMEOUT)
             first = client.recv(1, socket.MSG_PEEK)
             if first:
                 (serve_socks if first == b"\x05" else serve_http)(client)
         except TailnetError as error:
-            warn(error)
+            report(error)
         except (OSError, ValueError):
             pass
 
 
 def start_router():
     listener = socket.create_server(("127.0.0.1", 0))
+    LOCAL_PORTS.add(listener.getsockname()[1])
 
     def accept():
         while True:
@@ -248,6 +280,57 @@ def routed_env(port):
     env.pop("NO_PROXY", None)
     env.pop("no_proxy", None)
     return env
+
+
+# ---- persistent router for Hermes itself (`tailnet serve`) -------------------
+class FailureLog:
+    """Log failed tailnet connections: one line each, and the same line at most
+    once a minute. Public destinations are not logged (the client gets the error),
+    and neither is anything the client sent."""
+
+    def __init__(self, interval=60):
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.last = {}
+
+    def __call__(self, error):
+        if not isinstance(error, TailnetUnreachable):
+            return
+        message, now = str(error), time.monotonic()
+        with self.lock:
+            if now - self.last.get(message, now - self.interval) < self.interval:
+                return
+            if len(self.last) >= 256:
+                self.last.clear()
+            self.last[message] = now
+        warn(message)
+
+
+def serve(ready_fd=None):
+    """Route connections on 127.0.0.1:ROUTER_PORT until killed. Writes a newline
+    to ready_fd (s6 readiness notification) once the socket listens."""
+    try:
+        listener = socket.create_server(("127.0.0.1", ROUTER_PORT), backlog=128)
+    except OSError as error:
+        raise TailnetError(f"cannot listen on 127.0.0.1:{ROUTER_PORT} ({error.strerror})") from None
+    LOCAL_PORTS.add(ROUTER_PORT)
+    threading.stack_size(512 * 1024)  # two threads per connection; they need little stack
+    report = FailureLog()
+    if ready_fd is not None:
+        os.write(ready_fd, b"\n")
+        os.close(ready_fd)
+    warn(f"routing Hermes traffic on 127.0.0.1:{ROUTER_PORT}: *.ts.net and Tailscale IPs "
+         "through the tailscale service, everything else directly")
+    while True:
+        try:
+            client, _ = listener.accept()
+        except OSError:  # e.g. out of file descriptors: back off, keep serving
+            time.sleep(0.1)
+            continue
+        try:
+            threading.Thread(target=handle, args=(client, report), daemon=True).start()
+        except RuntimeError:  # cannot start a thread
+            client.close()
 
 
 # ---- ProxyCommand for ssh ----------------------------------------------------
@@ -288,6 +371,8 @@ def main(args):
         proxy_host()
         option = f"ProxyCommand={SELF} connect --tailnet-only %h %p"
         os.execvp(command, [command, "-o", option, *rest])
+    if command == "serve" and (not rest or (len(rest) == 2 and rest[0] == "--ready-fd")):
+        serve(int(rest[1]) if rest else None)
     if command == "connect" and len(rest) in (2, 3):
         host, port = rest[-2], int(rest[-1])
         if rest[0] == "--tailnet-only" and not is_tailnet(host):
