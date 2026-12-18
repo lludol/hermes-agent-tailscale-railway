@@ -5,6 +5,7 @@ Upstream upgrades are checked daily and tested automatically before they are pub
 ## Upgrades
 
 <!-- upgrades -->
+- 2026-12-18: Hermes Agent v1.0.6 → v1.0.7 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.7))
 - 2026-12-17: Hermes Agent v1.0.5 → v1.0.6 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6))
 - 2026-12-16: Hermes Agent v1.0.4 → v1.0.5 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.5))
 - 2026-12-16: Tailscale v1.106.5 → v1.106.6 ([release notes](https://github.com/tailscale/tailscale/releases/tag/v1.106.6))
