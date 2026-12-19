@@ -183,6 +183,14 @@ For SSH, Hermes needs its own key: run `ssh-keygen` in the Hermes terminal and a
 
 Hermes also gets a `tailnet-access` skill that tells it how to use these.
 
+**Group chats with agents on your other machines.** In Hermes Desktop, add both machines under **Settings → Machines**, make this Hermes the active machine, then open **New group chat** and pick agents from both. The group chat runs on this Hermes; the other machine's agent takes its turns on its own machine. The other machine lends its agent through its own Hermes gateway, which needs:
+
+- the API server platform enabled,
+- `gateway.room_link_url` set to an HTTPS address this Hermes can reach on your tailnet, for example a `tailscale serve` port on that machine pointing at its API server (`https://<device>.<tailnet>.ts.net:8443`),
+- approvals not set to `off`.
+
+The New group chat dialog names any missing piece. Your access rules must also let `tag:hermes` reach that port (the example above only opens `tcp:443`). The reverse direction, a group chat run on the other machine with this Hermes's agents in it, doesn't work: this template doesn't expose Hermes's API server on your tailnet.
+
 **How Hermes itself gets there.** A small router runs inside the hermes container on `127.0.0.1:1081`, and Hermes's processes get `HTTP_PROXY`/`HTTPS_PROXY` pointing at it (with `NO_PROXY` for `localhost` and `.railway.internal`). It sends your tailnet's names and 100.x IPs to the tailscale service and connects everything else directly itself, so your model provider and chat platforms don't depend on the tailscale service. HTTP(S) clients that honor `HTTP(S)_PROXY` (Hermes's group chats, `curl`, Python's urllib, httpx and requests) reach the tailnet this way.
 
 This means **all of Hermes's outbound connections now pass through the local router** (public ones are connected directly by it). It is supervised: if it stops, it is restarted at once; if it can't start at all, Hermes boots without it, with direct connections, and the logs say so.
