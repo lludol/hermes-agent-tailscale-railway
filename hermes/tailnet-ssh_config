@@ -1,7 +1,8 @@
 # Installed when TAILNET_ACCESS=on. Plain ssh, scp and git over ssh reach tailnet
-# machines through the tailscale service. Other hosts are not affected (and
-# `tailnet connect` connects directly to a 100.* address that is not Tailscale's).
-# Short MagicDNS names can't be matched: use the full *.ts.net name or 100.x IP.
+# machines through the tailscale service. `tailnet connect` decides per host:
+# Tailscale IPs and names under TAILNET_DOMAIN go through it, other *.ts.net
+# names and 100.* addresses that are not Tailscale's are connected directly.
+# Short MagicDNS names can't be matched: use the full name or the 100.x IP.
 Match host *.ts.net
     ProxyCommand /usr/local/bin/tailnet connect %h %p
 

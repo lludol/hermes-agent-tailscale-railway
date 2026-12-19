@@ -1,0 +1,21 @@
+#!/command/with-contenv /bin/sh
+# shellcheck shell=sh
+# Companion to ./run. $1 = exit code of ./run.
+#
+# Off (no routing decision from cont-init, or switched off at runtime) or
+# fallback done: exit 125 ("permanent failure, do not restart"), so the slot
+# stays down. On: count the start (./run's readiness watcher resets the count
+# once the router listens) and exit 0, so s6 restarts it; after 3 starts that
+# never became ready, ./run takes the fallback.
+
+# Runs as root: resolve commands from system directories only.
+PATH=/command:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+STATE=/run/hermes-tailnet-router
+
+if [ ! -f "$STATE/route" ] || [ ! -x /usr/local/bin/tailnet ] || [ -f "$STATE/fallback" ]; then
+    exit 125
+fi
+failures="$(cat "$STATE/failures" 2>/dev/null || echo 0)"
+echo "$((failures + 1))" >"$STATE/failures"
+exit 0

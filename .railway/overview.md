@@ -33,7 +33,7 @@ The first request can take up to a minute while the certificate is issued. Then 
 
 ### Reach your other devices (optional)
 
-Off by default. Set `TAILNET_ACCESS=on` on the **tailscale** service and redeploy both services to let Hermes connect to other machines on your tailnet. Tailscale's default rules allow **every** device, so [limit them first](https://github.com/lludol/hermes-agent-tailscale-railway#reach-your-other-devices-optional).
+Off by default. Set `TAILNET_ACCESS=on` on the **tailscale** service and redeploy both services to let Hermes connect to other machines on your tailnet: SSH, HTTP APIs, MCP servers, model endpoints, and group chats with Hermes agents on your other machines. Then set `TAILNET_DOMAIN` (the tailscale logs show the value) so Hermes can use your tailnet's names. Only your own tailnet goes through Tailscale; everything else connects directly. Tailscale's default rules allow **every** device, so [limit them first](https://github.com/lludol/hermes-agent-tailscale-railway#reach-your-other-devices-optional).
 
 ### Troubleshooting
 

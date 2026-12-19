@@ -5,6 +5,7 @@ Upstream upgrades are checked daily and tested automatically before they are pub
 ## Upgrades
 
 <!-- upgrades -->
+- 2026-12-19: With `TAILNET_ACCESS=on`, Hermes itself now reaches your tailnet too (group chats with agents on other machines, MCP servers, model endpoints), through a local router; public traffic still connects directly. Set the new `TAILNET_DOMAIN` (shown in the tailscale logs) to use names: only your own tailnet goes through Tailscale. See [Reach your other devices](https://github.com/lludol/hermes-agent-tailscale-railway#reach-your-other-devices-optional).
 - 2026-12-18: Hermes Agent v1.0.6 → v1.0.7 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.7))
 - 2026-12-17: Hermes Agent v1.0.5 → v1.0.6 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6))
 - 2026-12-16: Hermes Agent v1.0.4 → v1.0.5 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.5))

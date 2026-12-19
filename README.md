@@ -117,16 +117,23 @@ To change one, edit it and redeploy **hermes**.
 
 By default traffic only goes **into** Hermes. You can also let Hermes connect to other machines on your tailnet: HTTP APIs, SSH, any TCP service.
 
+This covers Hermes itself too, not just the terminal: group chats with agents on other machines, MCP servers, model endpoints (e.g. Ollama) and webhooks on your tailnet work with your tailnet's names and 100.x IPs, as long as their HTTP(S) client honors the proxy variables (see the limitations below).
+
+Only traffic to **your own** tailnet goes through Tailscale: its 100.x IPs and the names under your tailnet's domain (`TAILNET_DOMAIN`, e.g. `tail1234.ts.net`). Other `*.ts.net` names, such as other people's Funnel sites, and everything else connect directly.
+
 **1. Turn it on.** On the **tailscale** service, set `TAILNET_ACCESS=on`, then redeploy **both** services. Your Hermes URL is unavailable for about a minute.
 
-If the **hermes** service has no `TAILNET_ACCESS` variable (you deployed before this option existed), first add these two to it, exactly as written:
+Then set your tailnet's domain so Hermes can use names: the tailscale service's logs show the exact line once it's ready (`TAILNET_DOMAIN=tail1234.ts.net`; it's also your tailnet's DNS name in the [admin console](https://login.tailscale.com/admin/dns)). Set it on the **tailscale** service and redeploy both services again. Until then, Hermes itself reaches tailnet machines by 100.x IP only, and the `tailnet` command accepts any `*.ts.net` name (and says so).
+
+If you deployed before these options existed, add the missing ones yourself, exactly as written: on the **hermes** service,
 
 ```
 TAILNET_ACCESS=${{tailscale.TAILNET_ACCESS}}
 TAILNET_PROXY_HOST=${{tailscale.RAILWAY_PRIVATE_DOMAIN}}
+TAILNET_DOMAIN=${{tailscale.TAILNET_DOMAIN}}
 ```
 
-If your tailscale service has no `TAILNET_ACCESS` variable either, add it there.
+and on the **tailscale** service, `TAILNET_ACCESS` and `TAILNET_DOMAIN`.
 
 **2. Limit what Hermes can reach.**
 
@@ -167,7 +174,7 @@ tailnet curl https://<device>.<tailnet>.ts.net:<port>/
 | Command | Use |
 |---|---|
 | `tailnet curl <url>` | HTTP requests |
-| `tailnet ssh user@<device>.<tailnet>.ts.net` | SSH. Plain `ssh`, `scp` and `git` also work with `*.ts.net` names and 100.x IPs |
+| `tailnet ssh user@<device>.<tailnet>.ts.net` | SSH. Plain `ssh`, `scp` and `git` also work with your tailnet's names and 100.x IPs |
 | `tailnet scp <file> user@<device>.<tailnet>.ts.net:` | Copy files |
 | `tailnet env <command>` | Any program that honors `ALL_PROXY`, `HTTP_PROXY` or `HTTPS_PROXY` |
 | `tailnet status` | Check that the proxy answers |
@@ -176,14 +183,34 @@ For SSH, Hermes needs its own key: run `ssh-keygen` in the Hermes terminal and a
 
 Hermes also gets a `tailnet-access` skill that tells it how to use these.
 
+**Group chats with agents on your other machines.** In Hermes Desktop, add both machines under **Settings → Machines**, make this Hermes the active machine, then open **New group chat** and pick agents from both. The group chat runs on this Hermes; the other machine's agent takes its turns on its own machine. The other machine lends its agent through its own Hermes gateway, which needs:
+
+- the API server platform enabled,
+- `gateway.room_link_url` set to an HTTPS address this Hermes can reach on your tailnet, for example a `tailscale serve` port on that machine pointing at its API server (`https://<device>.<tailnet>.ts.net:8443`),
+- approvals not set to `off`.
+
+The New group chat dialog names any missing piece. Your access rules must also let `tag:hermes` reach that port (the example above only opens `tcp:443`). The reverse direction, a group chat run on the other machine with this Hermes's agents in it, doesn't work: this template doesn't expose Hermes's API server on your tailnet.
+
+**How Hermes itself gets there.** A small router runs inside the hermes container on `127.0.0.1:1081`, and Hermes's processes get `HTTP_PROXY`/`HTTPS_PROXY` pointing at it (with `NO_PROXY` for `localhost` and `.railway.internal`). It sends your tailnet's names and 100.x IPs to the tailscale service and connects everything else directly itself, so your model provider and chat platforms don't depend on the tailscale service. HTTP(S) clients that honor `HTTP(S)_PROXY` (Hermes's group chats, `curl`, Python's urllib, httpx and requests) reach the tailnet this way.
+
+This means **all of Hermes's outbound connections now pass through the local router** (public ones are connected directly by it). It is supervised: if it stops, it is restarted at once; if it can't start at all, Hermes boots without it, with direct connections, and the logs say so.
+
+To opt out, set `TAILNET_ROUTE_HERMES=off` on the **hermes** service: the `tailnet` command keeps working, Hermes's own connections are left alone. Setting your own proxy variables (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`) on the hermes service does the same: Hermes then uses yours. The logs say so at boot.
+
 **4. Limitations**
 
-- Use full `*.ts.net` names or 100.x IPs. Short names are not supported: the Hermes container has no MagicDNS.
-- TCP through `tailnet` and `ssh`. ICMP ping does not work; try a TCP or HTTP request instead. UDP is not wired up.
+- Use full names under your tailnet's domain or 100.x IPs. Short names are not supported: the Hermes container has no MagicDNS.
+- TCP only: HTTP(S) through the proxy variables, `tailnet` and `ssh`. ICMP ping does not work; try a TCP or HTTP request instead. UDP is not wired up.
 - Modest throughput (userspace networking): fine for APIs and SSH, not for bulk data.
-- Programs that ignore proxy variables can't use `tailnet env`.
+- Clients that ignore the proxy variables don't reach the tailnet by themselves: aiohttp clients without `trust_env=True`, stdio MCP servers (the MCP SDK passes them only a short list of environment variables), and Node's `fetch` unless `NODE_USE_ENV_PROXY=1` is set. These reach the tailnet only through the `tailnet` command (or `tailnet env`, if they honor `ALL_PROXY`).
 
-To turn it off, set `TAILNET_ACCESS=off` and redeploy both services. The command, the SSH settings and the skill are removed.
+To turn it off, set `TAILNET_ACCESS=off` and redeploy both services. The command, the SSH settings, the skill and the proxy variables are removed.
+
+| Variable | Service | Use |
+|---|---|---|
+| `TAILNET_ACCESS` | tailscale (hermes reads it) | `on` to reach your tailnet (default `off`) |
+| `TAILNET_DOMAIN` | tailscale (hermes reads it) | Your tailnet's domain, e.g. `tail1234.ts.net`: only names under it go to your tailnet |
+| `TAILNET_ROUTE_HERMES` | hermes | `off` keeps the `tailnet` command but leaves Hermes's own connections alone (default `on`) |
 
 ---
 
@@ -193,7 +220,7 @@ To turn it off, set `TAILNET_ACCESS=off` and redeploy both services. The command
 - **Sign-in always on.** A non-loopback Webapp can't run without a sign-in provider.
 - **No path into your tailnet by default; when enabled, limited by your Tailscale access rules.** With `TAILNET_ACCESS=off` there is no proxy, and nothing in either container can reach your other devices.
 - **The optional proxy has no password.** Anything on the project's Railway private network can use it (ports 1055 and 1080). By default that is only this template's two services, so don't add services you don't trust to the same project environment. It listens on the private network address only, so devices on your tailnet can't use it.
-- **The access rules are the only limit.** The proxy also reaches the public internet (which Hermes can already do directly). `tailnet` and the SSH settings send only `*.ts.net` names and Tailscale IPs through it, but that is routing, not protection: the agent has a terminal and can use the proxy directly.
+- **The access rules are the only limit.** The proxy also reaches the public internet (which Hermes can already do directly). `tailnet`, the SSH settings and Hermes's local router send only your tailnet's names and Tailscale IPs through it, but that is routing, not protection: the agent has a terminal and can use the proxy directly.
 - **The login link only appears in your Railway logs.** Whoever opens it first picks the Tailscale account, so don't share logs before signing in.
 - **Tailscale state is root-only**, in its own container and volume, out of reach of the agent.
 - **The agent can read its own sign-in variables** (it has a terminal). No Tailscale credential is ever on the hermes service.
