@@ -26,7 +26,7 @@ jobs:
 
       - name: shellcheck
         run: |
-          shellcheck scripts/test-local.sh scripts/upstream-upgrade.sh
+          shellcheck scripts/test-local.sh scripts/test-upgrade.sh scripts/upstream-upgrade.sh
           shellcheck -s sh hermes/railway-webapp-init.sh hermes/tailnet-init.sh hermes/start.sh tailscale/entrypoint.sh \
             hermes/tailnet-router/run hermes/tailnet-router/finish
           python3 -c 'import ast, sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]' hermes/tailnet.py scripts/test-tailnet-router.py
@@ -50,8 +50,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # test-upgrade.sh reads the previous Hermes pin from git history
 
       # Hermes boot, sign-in (browser + Desktop), Desktop API, cron, Tailscale
       # first boot, and an end-to-end Tailscale test against a local Headscale.
       - name: scripts/test-local.sh
         run: scripts/test-local.sh
+
+      # The previous Hermes version writes data, this checkout's version must read it.
+      - name: scripts/test-upgrade.sh
+        timeout-minutes: 15
+        run: scripts/test-upgrade.sh

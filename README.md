@@ -246,7 +246,7 @@ LLM usage is billed by your provider.
 ## Upgrades
 
 - **Checked daily.** New stable Hermes Agent and Tailscale releases are picked up automatically (no release candidates).
-- **Tested first.** Each upgrade passes the full test suite (boot, sign-in, Desktop API, cron, end-to-end Tailscale) before it's published. Major Hermes versions are reviewed by hand.
+- **Tested first.** Each upgrade passes the full test suite (boot, sign-in, Desktop API, cron, end-to-end Tailscale, and an upgrade from the previous Hermes version that must keep its data) before it's published. Major Hermes versions are reviewed by hand.
 - **You choose when.** Railway shows **update available** on your project; apply it when you like. See the [changelog](https://github.com/lludol/hermes-agent-tailscale-railway/blob/main/CHANGELOG.md).
 - **Your data stays** on the volume; Hermes migrates its config on first boot.
 
