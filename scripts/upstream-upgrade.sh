@@ -118,7 +118,7 @@ Automated upgrade of **${name}** from \`${current}\` to \`${latest}\` (${kind}).
 - Image: \`${image}:${latest}@${digest}\`
 - Previous: \`${image}:${current}@${current_digest}\`
 
-CI runs the full test suite (\`scripts/test-local.sh\`): Hermes boot, sign-in, Desktop API, and an end-to-end Tailscale test.
+CI runs the full test suite (\`scripts/test-local.sh\` and \`scripts/test-upgrade.sh\`): Hermes boot, sign-in, Desktop API, an end-to-end Tailscale test, and an upgrade from the previous Hermes version that must keep its data.
 $( [ "$kind" = major ] && echo "
 **Major version: not auto-merged.** Read the release notes, check for breaking changes, then merge by hand." || echo "
 Auto-merge is on: this PR merges once CI passes, and Railway then offers the update to template users." )
