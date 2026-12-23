@@ -643,8 +643,24 @@ print(httpx.get(sys.argv[1], timeout=30).text.strip())' "http://${PEER_NAME}:800
     && pass "Hermes's own venv Python, httpx (env proxy), reaches the peer by name" || fail "httpx by name"
 [ "$(as_gateway "$OUT_HERMES" curl -s -m 20 "http://${PEER_NAME}:8000/")" = peer-ok ] \
     && pass "plain curl reaches the peer by name" || fail "plain curl by name"
-[ "$(as_gateway "$OUT_HERMES" curl -s -p -m 20 "http://${PEER_NAME}:8000/")" = peer-ok ] \
-    && pass "plain curl through a CONNECT tunnel (how HTTPS goes) by name" || fail "plain curl CONNECT by name"
+# Failed once in CI for an unknown reason: on failure, show everything that can tell
+# which hop broke (curl, the router, the tailscale node, the peer's web server).
+rc=0
+st="$(as_gateway "$OUT_HERMES" curl -sSv -p -m 20 -w '\nconnect=%{http_connect} code=%{http_code} time=%{time_total}s' \
+    "http://${PEER_NAME}:8000/" 2>"$OUT_DIR/connect.err")" || rc=$?
+if [ "$rc" = 0 ] && [ "$(head -n1 <<<"$st")" = peer-ok ]; then
+    pass "plain curl through a CONNECT tunnel (how HTTPS goes) by name"
+else
+    {
+        echo "---- curl: exit code $rc, stdout ----"; echo "$st"
+        echo "---- curl: stderr (-v) ----"; cat "$OUT_DIR/connect.err"
+        echo "---- router: $(router_state "$OUT_HERMES") ----"
+        docker logs "$OUT_HERMES" 2>&1 | grep -E '^(tailnet:|\[tailnet-router\])' | tail -n 20 || true
+        echo "---- tailscale node, last lines ----"; docker logs --tail 15 "$OUT_NODE" 2>&1 || true
+        echo "---- peer web server, last requests ----"; docker logs --tail 5 "$OUT_WEB" 2>&1 || true
+    } | sed 's/^/  | /' >&2
+    fail "plain curl CONNECT by name (curl exit code $rc)"
+fi
 size="$(as_gateway "$OUT_HERMES" curl -s -m 60 "http://${PEER_NAME}:8000/big" | wc -c)"
 [ "$size" = 5000000 ] && pass "5 MB download with plain curl" || fail "plain curl download truncated: $size bytes"
 # A local server (this container runs no Webapp: no sign-in variables).
