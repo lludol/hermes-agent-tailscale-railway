@@ -143,6 +143,10 @@ TOKEN="$(openssl rand -hex 32)"
 docker network create "$NET" >/dev/null
 docker volume create "$VOL" >/dev/null
 
+# One less than there are, for the HERMES_CPUS check.
+TEST_CPUS=$(( $(docker run --rm --entrypoint nproc "$IMAGE") - 1 ))
+[ "$TEST_CPUS" -ge 1 ] || fail "this test needs at least 2 processors"
+
 step "Boot hermes (no Tailscale) on ${BASE}"
 docker run -d --name "$NAME" \
     --network "$NET" --network-alias hermes \
@@ -152,6 +156,7 @@ docker run -d --name "$NAME" \
     -e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$PASSWORD" \
     -e HERMES_DASHBOARD_BASIC_AUTH_SECRET="$SECRET" \
     -e HERMES_DASHBOARD_SESSION_TOKEN="$TOKEN" \
+    -e HERMES_CPUS="$TEST_CPUS" \
     "$IMAGE" >/dev/null || fail "docker run hermes"
 pass "container $NAME started"
 
@@ -183,6 +188,18 @@ printf '%s' "$logs" | grep -q '\[railway-init\] webapp: host=:: port=9120' \
     && pass "railway-init configured the Webapp" \
     || fail "railway-init log line missing"
 printf '%s' "$logs" | grep -q 'not PID 1' && fail "entrypoint fell back to the non-PID-1 path"
+
+# docker exec starts outside of the limit, so ask the running processes.
+cpus_of() { docker exec "$NAME" sh -c 'taskset -cp "$1" | sed "s/.*: //" | tr "," "\n" | while IFS=- read -r a b; do seq "$a" "${b:-$a}"; done | wc -l' sh "$1"; }
+gateway="$(docker exec "$NAME" pgrep -f '[g]ateway run' || true)"
+[ -n "$gateway" ] || fail "no gateway process found"
+for pid in 1 $gateway; do
+    [ "$(cpus_of "$pid")" = "$TEST_CPUS" ] || fail "process $pid may use $(cpus_of "$pid") processors, not $TEST_CPUS"
+done
+pass "HERMES_CPUS=$TEST_CPUS limits the supervisor and the gateway"
+bad="$(docker run --rm --entrypoint /opt/railway/cpu-limit.sh -e HERMES_CPUS=lots "$IMAGE" 2>&1)" \
+    && [[ "$bad" == *"HERMES_CPUS='lots' must be a whole number"* ]] \
+    && pass "a bad HERMES_CPUS only warns" || fail "unexpected answer to a bad HERMES_CPUS: $bad"
 
 host="$(docker exec "$NAME" hermes config get webapp.host 2>/dev/null | tail -1 | tr -d "'\" ")"
 [ "$host" = "::" ] && pass "config.yaml webapp.host = ::" || fail "webapp.host is '$host'"

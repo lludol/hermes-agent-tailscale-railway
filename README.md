@@ -284,6 +284,8 @@ The **hermes** volume is backed up **daily**. Check **hermes → Backups** shows
 
 **A short name doesn't resolve:** use the full `<device>.<tailnet>.ts.net` name.
 
+**`can't start new thread` or `Resource temporarily unavailable`:** the container ran out of its 1000 processes and threads. Railway shows it every processor of the host (often 48), and build tools start a thread for each. Set `HERMES_CPUS=16` on the **hermes** service and redeploy it: Hermes and all it starts then use only 16.
+
 **Browser tool fails (Chromium exit -6):** expected on Railway for now, see the known limitation above.
 
 **Image-size error on deploy:** use the Hobby plan or higher.
