@@ -5,6 +5,7 @@ Upstream upgrades are checked daily and tested automatically before they are pub
 ## Upgrades
 
 <!-- upgrades -->
+- 2026-12-28: Hermes Agent v1.1.1 → v1.1.2 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.2))
 - 2026-12-25: Hermes Agent v1.1.0 → v1.1.1 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.1))
 - 2026-12-24: Hermes Agent v1.0.8 → v1.1.0 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.0))
 - 2026-12-20: Hermes Agent v1.0.7 → v1.0.8 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8))
