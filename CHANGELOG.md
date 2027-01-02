@@ -5,6 +5,7 @@ Upstream upgrades are checked daily and tested automatically before they are pub
 ## Upgrades
 
 <!-- upgrades -->
+- 2027-01-02: Hermes Agent v1.1.2 → v1.1.3 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.3))
 - 2026-12-28: New optional variable `HERMES_CPUS` on the hermes service: how many processors Hermes and all it starts may use. It helps if builds use up the 1000 processes and threads of the container. Without it, nothing changes.
 - 2026-12-28: Hermes Agent v1.1.1 → v1.1.2 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.2))
 - 2026-12-25: Hermes Agent v1.1.0 → v1.1.1 ([release notes](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.1))
